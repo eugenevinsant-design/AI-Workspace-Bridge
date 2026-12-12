@@ -1,0 +1,38 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+const {startServer}=require('../src/server');
+const {conversationFromUrl,conversationUrl}=require('../src/conversation');
+const id='12345678-1234-1234-1234-123456789abc',other='abcdef12-1234-1234-1234-123456789abc',extension='a'.repeat(32);
+test('resume accepts only an exact private ChatGPT conversation URL',()=>{
+  assert.equal(conversationFromUrl(conversationUrl(id)),id);
+  for(const s of ['https://chatgpt.com/','https://chatgpt.com/share/'+id,'https://evil.example/c/'+id,'https://chatgpt.com.evil.example/c/'+id,'https://chatgpt.com/c/'+id+'?x=1','https://chatgpt.com/c/'+id+'/x','https://user@chatgpt.com/c/'+id])assert.equal(conversationFromUrl(s),null);
+});
+test('resume pins the selected conversation, rotates token and resets read grant',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'awb-resume-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  let approvals=0;const saved=[];
+  const s=await startServer({root,port:0,approve:async()=>{approvals++;return 'read-session';},onConversation:c=>saved.push(c)});
+  t.after(()=>s.stop());
+  const base='http://127.0.0.1:'+s.port;
+  const post=(route,body,token)=>fetch(base+route,{method:'POST',headers:{Origin:'chrome-extension://'+extension,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body)});
+  const call=c=>({action:'list_files',arguments:{path:'.'},conversation:c});
+  assert.equal((await post('/call',call(id),s.token)).status,200);
+  assert.equal(s.readAccess,true);assert.deepEqual(saved,[id]);
+  const old=s.token;
+  const ticket=s.issueTicket(extension,{autoExchange:true,conversation:other});
+  assert.equal(s.readAccess,false);assert.notEqual(s.token,old);
+  assert.equal((await post('/call',call(other),old)).status,401);
+  const paired=await (await post('/pair',{ticket})).json();
+  assert.equal(paired.conversation,other);assert.equal(paired.autoExchange,true);
+  assert.equal((await post('/call',call(id),paired.token)).status,403);
+  assert.equal((await post('/call',call(null),paired.token)).status,403);
+  assert.equal(approvals,1);
+  assert.equal((await post('/call',call(other),paired.token)).status,200);
+  assert.equal(approvals,2);assert.deepEqual(saved,[id,other]);
+  const newTicket=s.issueTicket(extension);
+  assert.equal((await (await post('/pair',{ticket:newTicket})).json()).conversation,null);
+});

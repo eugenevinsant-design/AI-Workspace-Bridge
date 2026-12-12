@@ -1,11 +1,12 @@
 'use strict';
 const http = require('node:http');
 const crypto = require('node:crypto');
+const {validConversation}=require('./conversation');
 const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
-function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port=PORT}) {
+function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null, ticketAutoExchange=false;
-  let readGrant=false, grantEpoch=0;
+  let readGrant=false, grantEpoch=0, sessionConversation=null;
   function revokeReadAccess(){readGrant=false;grantEpoch++;audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
     const send=(code,obj)=>{ if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
@@ -43,13 +44,17 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
         if(!ticket||Date.now()>expires||typeof offered!=='string'||offered.length!==64||!authorized('Bearer '+offered,ticket)){audit('Pair rejected: invalid or expired ticket');return send(401,{status:'error',error:'Expired or invalid pairing ticket'});}
         const autoExchange=ticketAutoExchange;
         ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;audit('Browser paired'+(autoExchange?' · auto exchange authorized':''));
-        return send(200,{status:'success',token,autoExchange});
+        return send(200,{status:'success',token,autoExchange,conversation:sessionConversation});
       }
       if(busy) return send(409,{status:'error',error:'Another request is pending'});
       busy=true;owns=true;
       const chunks=[];let size=0;
       for await(const chunk of req){ size+=chunk.length;if(size>MAX_BODY){send(413,{status:'error',error:'Request too large'});return;}chunks.push(chunk); }
-      const call=validate(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const raw=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const call=validate(raw);
+      const conv=raw.conversation??null;
+      if(conv!==null&&!validConversation(conv))return send(400,{status:'error',error:'Invalid conversation ID'});
+      if(sessionConversation&&conv!==sessionConversation)return send(403,{status:'error',error:'Session belongs to a different conversation'});
       audit(`${call.action}: requested`);
       const readOnly=isReadOnly(call);
       const epoch=grantEpoch;
@@ -58,6 +63,12 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
       const decision=autoApproved?true:await approve(call);
       const accepted=decision===true||(readOnly&&decision==='read-session');
       if(!active||!canAccess()||!accepted||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': cancelled');return send(403,{status:'error',error:'Not approved or session stopped'});}
+      if(conv&&!sessionConversation)sessionConversation=conv;
+      if(conv){
+        // Only a conversation that actually passed local approval is remembered.
+        try{await onConversation(conv);}catch{audit('Could not remember conversation');}
+      }
+      if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch))return send(403,{status:'error',error:'Session changed before operation'});
       if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
       if(autoApproved)audit(call.action+': approved by session read permission');
       const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch));
@@ -70,7 +81,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');revokeReadAccess();targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false,conversation=null}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');if(conversation!==null&&(!extensionId||!validConversation(conversation)))throw Error('Invalid resume conversation');revokeReadAccess();sessionConversation=conversation;targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;sessionConversation=null;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};

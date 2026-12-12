@@ -2,7 +2,7 @@
   "name": "ai-workspace-bridge",
   "displayName": "AI Workspace Bridge",
   "description": "User-approved local workspace bridge for AI chat",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "publisher": "eugenevinsant-design",
   "engines": {
     "vscode": "^1.90.0"
@@ -58,6 +58,14 @@
       {
         "command": "awb.openChatAuto",
         "title": "AI Workspace Bridge: Open ChatGPT with Auto Exchange"
+      },
+      {
+        "command": "awb.resumeLast",
+        "title": "AI Workspace Bridge: Resume Last Conversation"
+      },
+      {
+        "command": "awb.resumeByLink",
+        "title": "AI Workspace Bridge: Resume Conversation by URL"
       }
     ],
     "viewsContainers": {

@@ -11,7 +11,7 @@
   shadow.append(style);const section=document.createElement('section');shadow.append(section);document.body.append(host);
   const node=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;section.append(e);return e;};
   node('h3','AI Workspace Bridge '+chrome.runtime.getManifest().version+' · Connected');
-  const status=node('p','Ожидание запроса ChatGPT');
+  const status=node('p',hello.resume?'Восстанавливаем подключение к выбранному диалогу.':'Ожидание запроса ChatGPT');
   const setup=node('button','Вставить инструкцию');setup.hidden=!hello.prompt;
   const copySetup=node('button','Копировать инструкцию');copySetup.hidden=!hello.prompt;
   const autoLabel=node('label','Автоматически передавать запросы в VS Code с учётом разрешений');
@@ -49,6 +49,8 @@
   const currentConversation=()=>requests.conversationId(location.pathname);
   function sameChat(){return requests.canUseConversation(conversation,location.pathname);}
   function boundChat(){return Boolean(conversation&&conversation===currentConversation());}
+  const setupLocation=()=>hello.resume?boundChat():location.pathname==='/';
+  const freshId=c=>!seen.has(c.id)&&(!hello.resume||relay.samePrefix(c,hello.prefix));
   const composer=()=>editor.find(document);
   const sendButton=()=>relay.findSend(document,composer(),editor.visible);
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
@@ -101,7 +103,7 @@
   const put=text=>!generating()&&editor.put(document,text);
   let settingUp=false;
   async function setupChat(){
-    if(!bootstrap||location.pathname!=='/'||generating()||settingUp||disposed)return;
+    if(!bootstrap||!setupLocation()||generating()||settingUp||disposed)return;
     settingUp=true;
     try{
       const instruction=bootstrap;
@@ -110,14 +112,14 @@
       if(!el||!editor.matches(el,instruction)){
         if(!put(instruction)){status.textContent='Редактор не готов или вставка не поддерживается.';return;}
       }
-      const r=await msg({type:'bootstrapDone'});
+      const r=await msg({type:'bootstrapDone',prefix:hello.prefix});
       if(!r?.ok){status.textContent='Сессия истекла. Откройте ChatGPT из VS Code повторно.';return;}
       initialized=true;bootstrap=null;setup.hidden=true;copySetup.hidden=true;review.hidden=true;status.textContent='Инструкция вставлена. Если не отправится автоматически, нажмите Enter.';
       // The fixed setup message contains no local project data.
       for(let i=0;i<30;i++){
         await new Promise(r=>setTimeout(r,150));
         const el=composer(),button=sendButton();
-        if(disposed||location.pathname!=='/'||!el||!editor.matches(el,instruction)||generating())break;
+        if(disposed||!setupLocation()||!el||!editor.matches(el,instruction)||generating())break;
         if(button){button.click();status.textContent='Инструкция передана на отправку.';break;}
       }
     }finally{settingUp=false;}
@@ -129,7 +131,7 @@
     catch{review.value=bootstrap;review.hidden=false;review.focus();review.select();status.textContent='Скопируйте выделенную инструкцию Ctrl+C, вставьте в чат и нажмите «Вставить инструкцию».';}
   });
   async function initialize(){
-    for(let i=0;i<60&&bootstrap&&!disposed&&location.pathname==='/';i++){
+    for(let i=0;i<60&&bootstrap&&!disposed&&setupLocation();i++){
       const el=composer();
       if(el&&(empty(el)||editor.matches(el,bootstrap)))await setupChat();
       if(!bootstrap)return;
@@ -174,7 +176,7 @@
     if(result){if(!checkReceipt()&&autoReturn.checked&&!autoSending&&!sendAttempted)sendResult();return;}
     if(generating()){clearCandidate();diagnostics.textContent='ChatGPT формирует ответ…';return;}
     const {calls,state}=requests.extract(document);
-    const fresh=calls.filter(c=>!seen.has(c.id));
+    const fresh=calls.filter(freshId);
     if(state==='unverified'){
       if(!fresh.length){clearCandidate();diagnostics.textContent='Нет новых JSON-запросов.';return;}
       showUnverified(fresh);
@@ -189,7 +191,7 @@
     }
     if(selectionKey)clearCandidate();
     diagnostics.textContent=state==='no-turns'?'Разметка сообщений не распознана. Можно передать JSON вручную.':state==='waiting-assistant'?'Ожидаем ответ ChatGPT.':state==='multiple'?'Найдено несколько запросов; автоматическая передача отключена.':state==='no-json'?'В последнем ответе JSON не найден.':'JSON найден: '+calls.length;
-    if(calls.length!==1||fresh.length!==1){clearCandidate();return;}
+    if(fresh.length!==1||(!hello.resume&&calls.length!==1)){clearCandidate();return;}
     const c=fresh[0], k=currentConversation()+':'+JSON.stringify(c);
     if(k!==candidateKey){candidateKey=k;stableSince=Date.now();pending=null;run.disabled=true;return;}
     if(Date.now()-stableSince<1000)return;
@@ -205,11 +207,11 @@
   manualRun.addEventListener('click',()=>{
     if(!initialized||disposed||busy||result||!sameChat()||generating()){status.textContent='Дождитесь ответа и завершите предыдущую операцию в связанном чате.';return;}
     const c=requests.parse(manualInput.value);
-    if(!c||seen.has(c.id)){status.textContent='Некорректный JSON или уже использованный id.';return;}
+    if(!c||!freshId(c)){status.textContent='Некорректный JSON, старый или уже использованный id. Попросите ChatGPT создать запрос с новой меткой.';return;}
     pending=c;manualOpen=false;manualInput.value='';manualInput.hidden=true;manualRun.hidden=true;execute();
   });
   async function execute(){
-    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending, automaticUnknown=unverifiedAuto;clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
+    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending, automaticUnknown=unverifiedAuto;if(!freshId(c)){clearCandidate();return;}clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
     try{const r=await msg({type:'call',call:c,conversation:target,unverifiedAuto:automaticUnknown});if(!r?.ok){seen.add(c.id);status.textContent='Запрос не принят: '+(r?.error||'Bridge unavailable')+'. Повторите с новым id; не повторяйте операции записи вслепую.';return;}conversation=target;seen.add(c.id);result='AWB_RESULT\n'+JSON.stringify(r.result,null,2);resultSignature=relay.resultSignature(result);receiptWasPresent=relay.hasReceipt(pageText(),resultSignature);sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');}
     catch(e){seen.add(c.id);status.textContent='Ошибка передачи (не повторяется автоматически): '+explainError(e);}
     finally{busy=false;}
