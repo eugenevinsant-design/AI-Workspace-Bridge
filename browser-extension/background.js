@@ -12,8 +12,10 @@ const key=id=>'awb-tab-'+id;
 async function get(id){return (await chrome.storage.session.get(key(id)))[key(id)];}
 async function set(id,v){await chrome.storage.session.set({[key(id)]:v});}
 const inFlight=new Set();
-async function request(path,body,token,timeout=120000){
-  const r=await fetch(ORIGIN+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(path==='/pair'?{'X-AWB-Pair':'1'}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(timeout)});
+const validPort=p=>Number.isInteger(p)&&p>=1&&p<=65535;
+async function request(path,body,token,timeout=120000,port=18761){
+  if(!validPort(port))throw Error('Invalid loopback port');
+  const r=await fetch('http://127.0.0.1:'+port+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(path==='/pair'?{'X-AWB-Pair':'1'}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(timeout)});
   const data=await r.json();return {http:r.status,data};
 }
 function allowedChat(sender){try{return sender.frameId===0&&Number.isInteger(sender.tab?.id)&&new URL(sender.url).origin==='https://chatgpt.com';}catch{return false;}}
@@ -22,24 +24,24 @@ const pairing=new Map();
 function parsePair(url){
   try{
     const u=new URL(url);
-    if(u.origin!==ORIGIN)return null;
+    if(u.protocol!=='http:'||u.hostname!=='127.0.0.1'||!validPort(Number(u.port)))return null;
     const match=u.pathname.match(/^\/connect\/([a-f0-9]{64})$/);
     if(match)return match[1];
     if(u.pathname==='/connect'&&/^#[a-f0-9]{64}$/.test(u.hash))return u.hash.slice(1);
   }catch{}
   return null;
 }
-async function pairTab(id,ticket){
+async function pairTab(id,ticket,port=18761){
   if(pairing.has(id))return pairing.get(id);
   const work=(async()=>{
-    const {http,data}=await request('/pair',{ticket});
+    const {http,data}=await request('/pair',{ticket},undefined,10000,port);
     if(http!==200||!/^[a-f0-9]{64}$/.test(data.token||''))throw Error(data.error||'Pairing rejected');
     const previous=await chrome.storage.session.get(null);
-    const oldKeys=Object.keys(previous).filter(k=>k.startsWith('awb-tab-'));
+    const oldKeys=Object.keys(previous).filter(k=>k.startsWith('awb-tab-')&&(previous[k]?.port??18761)===port);
     if(oldKeys.length)await chrome.storage.session.remove(oldKeys);
     const conversation=data.conversation??null;
     if(conversation!==null&&!validConversation(conversation))throw Error('Invalid resume target');
-    await set(id,{token:data.token,bootstrap:true,seen:[],conversation,resume:conversation!==null,prefix:'awb-'+crypto.randomUUID().replace(/-/g,'')+'-',autoUnverified:data.autoExchange===true,autoReturn:data.autoExchange===true});
+    await set(id,{token:data.token,port,bootstrap:true,seen:[],conversation,resume:conversation!==null,prefix:'awb-'+crypto.randomUUID().replace(/-/g,'')+'-',autoUnverified:data.autoExchange===true,autoReturn:data.autoExchange===true});
     await chrome.tabs.update(id,{url:conversation?CHAT+'c/'+conversation:CHAT});
     return {ok:true};
   })();
@@ -52,11 +54,11 @@ async function handle(m,sender){
     const u=new URL(sender.url||'http://invalid');
     if(sender.id!==chrome.runtime.id||sender.frameId!==0||!Number.isInteger(id)||u.protocol!=='chrome-extension:'||u.hostname!==chrome.runtime.id||u.pathname!=='/connect.html'||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid extension pairing page');
     if(!(await chrome.permissions.contains({origins:['http://127.0.0.1/*','https://chatgpt.com/*']})))throw Error('Grant this extension access to localhost and chatgpt.com in browser settings, then reopen from VS Code.');
-    return pairTab(id,m.ticket);
+    return pairTab(id,m.ticket,m.port??18761);
   }
   if(m.type==='pair'){
     if(sender.frameId!==0||!Number.isInteger(id)||parsePair(sender.url)!==m.ticket||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid pairing source');
-    return pairTab(id,m.ticket);
+    return pairTab(id,m.ticket,Number(new URL(sender.url).port));
   }
   if(!allowedChat(sender))throw Error('Unsupported sender');
   const session=await get(id);
@@ -69,10 +71,10 @@ async function handle(m,sender){
   const conv=u.pathname.match(/^\/c\/([^/]+)\/?$/)?.[1]||null;
   if(session.conversation&&session.conversation!==conv)throw Error('This session belongs to another chat. Reopen from VS Code.');
   if(m.type==='hello'){
-    const status=await request('/status',{},session.token);
+    const status=await request('/status',{},session.token,5000,session.port??18761);
     if(status.http!==200){await chrome.storage.session.remove(key(id));throw Error('Session expired. Reopen from VS Code.');}
     const instruction=instructionFor(session.prefix||'awb-legacy-',session.resume===true);
-    return {ok:true,prompt:session.bootstrap&&setupLocation(session,u.pathname)?instruction:null,instruction,conversation:session.conversation,resume:session.resume===true,seen:session.seen,bootstrapPending:session.bootstrap,prefix:session.prefix||null,autoUnverified:session.autoUnverified===true,autoReturn:session.autoReturn===true};
+    return {ok:true,pendingCall:session.pendingCall||null,prompt:session.bootstrap&&setupLocation(session,u.pathname)?instruction:null,instruction,conversation:session.conversation,resume:session.resume===true,seen:session.seen,bootstrapPending:session.bootstrap,prefix:session.prefix||null,autoUnverified:session.autoUnverified===true,autoReturn:session.autoReturn===true};
   }
   if(m.type==='bootstrapDone'){
     if(!session.bootstrap||!setupLocation(session,u.pathname)||(session.resume&&m.prefix!==session.prefix))return {ok:false};
@@ -81,7 +83,7 @@ async function handle(m,sender){
   if(m.type==='preferences'){
     if(typeof m.autoUnverified!=='boolean'||typeof m.autoReturn!=='boolean')throw Error('Invalid settings');
     if(inFlight.has(id))throw Error('Дождитесь завершения текущего запроса VS Code');
-    const status=await request('/status',{},session.token,5000);
+    const status=await request('/status',{},session.token,5000,session.port??18761);
     if(status.http!==200)throw Error('Сессия истекла. Откройте ChatGPT из VS Code заново.');
     const current=await get(id);
     if(!current||current.token!==session.token||current.conversation!==session.conversation||inFlight.has(id))throw Error('Состояние сессии изменилось. Повторите после завершения операции.');
@@ -92,20 +94,36 @@ async function handle(m,sender){
   }
   if(m.type==='canReturn'){
     if(!conv||session.conversation!==conv||m.conversation!==conv||!session.autoReturn)return {ok:false};
-    const status=await request('/status',{},session.token,5000);
+    const status=await request('/status',{},session.token,5000,session.port??18761);
     const current=await get(id);
     return {ok:status.http===200&&current?.token===session.token&&current?.autoReturn===true&&current?.conversation===conv};
   }
+  if(m.type==='recover'){
+    const pending=session.pendingCall;
+    if(!pending||pending.conversation!==conv||m.id!==pending.id)return {ok:false,error:'No matching pending result'};
+    if(inFlight.has(id))return {ok:true,state:'pending'};
+    const receipt=await request('/receipt',{id:pending.id,conversation:conv},session.token,5000,session.port??18761);
+    const latest=await get(id);
+    if(!latest||latest.token!==session.token||latest.pendingCall?.id!==pending.id)throw Error('Session replaced');
+    if(receipt.http!==200)return {ok:false,error:receipt.data.error||'Receipt unavailable'};
+    if(receipt.data.state==='done')return {ok:true,state:'done',result:{id:pending.id,...receipt.data.body}};
+    return {ok:true,state:receipt.data.state};
+  }
+  if(m.type==='ackResult'){
+    if(session.pendingCall?.id!==m.id||session.pendingCall.conversation!==conv)throw Error('No matching result');
+    if(inFlight.has(id))throw Error('Request pending');
+    delete session.pendingCall;await set(id,session);return {ok:true};
+  }
   if(m.type==='call'){
     if(session.bootstrap||!validCall(m.call)||!conv||m.conversation!==conv)throw Error('Complete ChatGPT setup and use a valid request first');
-    if(session.resume&&!currentPrefix(session,m.call))throw Error('Old request: use the new session prefix');
+    if(!currentPrefix(session,m.call))throw Error('Old request: use the new session prefix');
     if(m.unverifiedAuto===true&&(!session.autoUnverified||!session.prefix||!m.call.id.startsWith(session.prefix)))throw Error('Automatic transfer of unverified requests is not enabled for this session');
-    if(inFlight.has(id)||session.seen.includes(m.call.id))throw Error('Request already handled or pending');
+    if(session.pendingCall||inFlight.has(id)||session.seen.includes(m.call.id))throw Error('Request already handled or pending');
     if(session.seen.length>=200)throw Error('Session limit reached. Reopen from VS Code.');
-    session.conversation=conv;session.seen.push(m.call.id);inFlight.add(id);
+    session.conversation=conv;session.seen.push(m.call.id);session.pendingCall={id:m.call.id,conversation:conv};inFlight.add(id);
     try{
       await set(id,session);
-      const {http,data}=await request('/call',{action:m.call.action,arguments:m.call.arguments,conversation:conv},session.token);
+      const {http,data}=await request('/call',{id:m.call.id,action:m.call.action,arguments:m.call.arguments,conversation:conv},session.token,120000,session.port??18761);
       if(http===401){await chrome.storage.session.remove(key(id));}
       const latest=await get(id);
       if(!latest||latest.token!==session.token)throw Error('Session replaced; result not returned');
@@ -123,5 +141,5 @@ chrome.action.onClicked.addListener(()=>chrome.tabs.create({url:chrome.runtime.g
 chrome.tabs.onUpdated.addListener((id,change,tab)=>{
   if(change.status!=='complete')return;
   const ticket=parsePair(tab.url||'');
-  if(ticket)pairTab(id,ticket).catch(()=>console.warn('AI Workspace Bridge: pairing failed; reopen from VS Code.'));
+  if(ticket)pairTab(id,ticket,Number(new URL(tab.url).port)).catch(()=>console.warn('AI Workspace Bridge: pairing failed; reopen from VS Code.'));
 });

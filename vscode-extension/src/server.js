@@ -2,14 +2,17 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const {validConversation}=require('./conversation');
+const {createLedger}=require('./ledger');
 const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
 function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null, ticketAutoExchange=false;
   let readGrant=false, grantEpoch=0, sessionConversation=null;
-  function revokeReadAccess(){readGrant=false;grantEpoch++;audit('Session read access revoked');}
+  let ledger=createLedger();
+  function revokeReadAccess(){readGrant=false;grantEpoch++;ledger.withhold();audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
-    const send=(code,obj)=>{ if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
+    let record=null;
+    const send=(code,obj)=>{if(record)record.finish(code,obj); if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
     let owns=false;
     try {
       if(!active) return send(404,{status:'error',error:'Not found'});
@@ -21,14 +24,14 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onCo
         const nonce=crypto.randomBytes(18).toString('base64');
         const destination='chrome-extension://'+targetExtension+'/connect.html';
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; script-src 'nonce-"+nonce+"'; frame-ancestors 'none'; base-uri 'none'"});
-        return res.end('<!doctype html><meta charset="utf-8"><title>AI Workspace Bridge</title><h1>AI Workspace Bridge</h1><p>Открываем установленное расширение браузера…</p><p><a id="open">Открыть расширение вручную, если переход не произошёл</a></p><script nonce="'+nonce+'">const destination='+JSON.stringify(destination)+'+"#"+location.pathname.split("/").pop();document.getElementById("open").href=destination;location.replace(destination);</script>');
+        return res.end('<!doctype html><meta charset="utf-8"><title>AI Workspace Bridge</title><h1>AI Workspace Bridge</h1><p>Открываем установленное расширение браузера…</p><p><a id="open">Открыть расширение вручную, если переход не произошёл</a></p><script nonce="'+nonce+'">const destination='+JSON.stringify(destination)+'+"#"+location.port+":"+location.pathname.split("/").pop();document.getElementById("open").href=destination;location.replace(destination);</script>');
       }
       if(req.method==='GET' && (req.url==='/connect'||/^\/connect\/[a-f0-9]{64}$/.test(req.url))){
         audit('Browser opened connection page');
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"});
         return res.end('<!doctype html><meta charset="utf-8"><title>AI Workspace Bridge</title><h1>AI Workspace Bridge</h1><p>Connecting to ChatGPT. If this page stays open, install or reload the companion browser extension and click Open ChatGPT in VS Code again.</p>');
       }
-      if(req.method!=='POST' || !['/call','/pair','/status'].includes(req.url))return send(404,{status:'error',error:'Not found'});
+      if(req.method!=='POST' || !['/call','/pair','/status','/receipt'].includes(req.url))return send(404,{status:'error',error:'Not found'});
       const origin=req.headers.origin;
       if(req.headers.host!==`127.0.0.1:${server.address().port}` || (origin && !/^chrome-extension:\/\/[a-p]{32}$/.test(origin))) return send(403,{status:'error',error:'Origin rejected'});
       if(req.url!=='/pair' && !authorized(req.headers.authorization,token)) return send(401,{status:'error',error:'Invalid session token'});
@@ -46,16 +49,28 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onCo
         ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;audit('Browser paired'+(autoExchange?' · auto exchange authorized':''));
         return send(200,{status:'success',token,autoExchange,conversation:sessionConversation});
       }
-      if(busy) return send(409,{status:'error',error:'Another request is pending'});
-      busy=true;owns=true;
       const chunks=[];let size=0;
       for await(const chunk of req){ size+=chunk.length;if(size>MAX_BODY){send(413,{status:'error',error:'Request too large'});return;}chunks.push(chunk); }
       const raw=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const call=validate(raw);
+      if(!active||!canAccess()||!authorized(req.headers.authorization,token))return send(403,{status:'error',error:'Session changed'});
+      const call=req.url==='/call'?validate(raw):null;
       const conv=raw.conversation??null;
       if(conv!==null&&!validConversation(conv))return send(400,{status:'error',error:'Invalid conversation ID'});
       if(sessionConversation&&conv!==sessionConversation)return send(403,{status:'error',error:'Session belongs to a different conversation'});
-      audit(`${call.action}: requested`);
+      const requestId=raw.id??null;
+      if(requestId!==null&&(typeof requestId!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(requestId)))return send(400,{status:'error',error:'Invalid request ID'});
+      if(req.url==='/receipt'){
+        if(!requestId)return send(400,{status:'error',error:'Request ID required'});
+        return send(200,ledger.receipt(requestId,conv));
+      }
+      if(requestId){
+        const prior=ledger.lookup(requestId,conv,call);
+        if(prior)return send(prior.code,prior.body);
+      }
+      if(busy)return send(409,{status:'error',error:'Another request is pending'});
+      if(requestId){record=ledger.begin(requestId,conv,call);if(!record)return send(429,{status:'error',error:'Session request limit reached'});}
+      busy=true;owns=true;
+      audit(call.action+': requested');
       const readOnly=isReadOnly(call);
       const epoch=grantEpoch;
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token))return send(403,{status:'error',error:'Workspace or session unavailable'});
@@ -81,7 +96,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onCo
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false,conversation=null}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');if(conversation!==null&&(!extensionId||!validConversation(conversation)))throw Error('Invalid resume conversation');revokeReadAccess();sessionConversation=conversation;targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;sessionConversation=null;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false,conversation=null}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');if(conversation!==null&&(!extensionId||!validConversation(conversation)))throw Error('Invalid resume conversation');revokeReadAccess();ledger=createLedger();sessionConversation=conversation;targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;sessionConversation=null;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};

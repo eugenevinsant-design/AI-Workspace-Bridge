@@ -48,13 +48,14 @@
   const disconnect=node('button','Отключить');
   let pending=null,busy=false,result='',seen=new Set(hello.seen||[]),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!hello.bootstrapPending,disposed=false;
   const editor=globalThis.AWBComposer, requests=globalThis.AWBRequests, relay=globalThis.AWBRelay;
+  let pendingReceipt=hello.pendingCall?.id||null,recovering=false,acknowledging=false;
   let prefBusy=false,autoSending=false,sendAttempted=false,receiptWasPresent=false,resultSignature=null,unverifiedAuto=false;
   let conversation=hello.conversation||null,manualOpen=false,unverifiedCalls=[],selectionKey='',selectedKey='';
   const currentConversation=()=>requests.conversationId(location.pathname);
   function sameChat(){return requests.canUseConversation(conversation,location.pathname);}
   function boundChat(){return Boolean(conversation&&conversation===currentConversation());}
   const setupLocation=()=>hello.resume?boundChat():location.pathname==='/';
-  const freshId=c=>!seen.has(c.id)&&(!hello.resume||relay.samePrefix(c,hello.prefix));
+  const freshId=c=>!seen.has(c.id)&&relay.samePrefix(c,hello.prefix);
   const composer=()=>editor.find(document);
   const sendButton=()=>relay.findSend(document,composer(),editor.visible);
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
@@ -176,7 +177,8 @@
   function detect(){
     if(!initialized||disposed)return;
     if(!sameChat()){clearCandidate();diagnostics.textContent=conversation?'Разговор изменился. Вернитесь в связанный чат или откройте новую сессию из VS Code.':'Ожидаем создание разговора.';return;}
-    if(busy||manualOpen||prefBusy)return;
+    if(busy||manualOpen||prefBusy||acknowledging)return;
+    if(pendingReceipt&&!result){recoverResult();return;}
     if(result){if(!checkReceipt()&&autoReturn.checked&&!autoSending&&!sendAttempted)sendResult();return;}
     if(generating()){clearCandidate();diagnostics.textContent='ChatGPT формирует ответ…';return;}
     const {calls,state}=requests.extract(document);
@@ -215,16 +217,41 @@
     pending=c;manualOpen=false;manualInput.value='';manualInput.hidden=true;manualRun.hidden=true;execute();
   });
   async function execute(){
-    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending, automaticUnknown=unverifiedAuto;if(!freshId(c)){clearCandidate();return;}clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
-    try{const r=await msg({type:'call',call:c,conversation:target,unverifiedAuto:automaticUnknown});if(!r?.ok){seen.add(c.id);status.textContent='Запрос не принят: '+(r?.error||'Bridge unavailable')+'. Повторите с новым id; не повторяйте операции записи вслепую.';return;}conversation=target;seen.add(c.id);result='AWB_RESULT\n'+JSON.stringify(r.result,null,2);resultSignature=relay.resultSignature(result);receiptWasPresent=relay.hasReceipt(pageText(),resultSignature);sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');}
-    catch(e){seen.add(c.id);status.textContent='Ошибка передачи (не повторяется автоматически): '+explainError(e);}
+    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;conversation=target;const c=pending, automaticUnknown=unverifiedAuto;if(!freshId(c)){clearCandidate();return;}clearCandidate();busy=true;pendingReceipt=c.id;status.textContent='Подтвердите операцию в VS Code: '+c.action;
+    try{
+      const r=await msg({type:'call',call:c,conversation:target,unverifiedAuto:automaticUnknown});
+      if(!r?.ok){seen.add(c.id);status.textContent='Передача не подтверждена: '+(r?.error||'Bridge unavailable')+'. Проверяем журнал, не повторяем команду.';return;}
+      conversation=target;seen.add(c.id);receiveResult(r.result);
+    }catch(e){seen.add(c.id);status.textContent='Связь прервана: '+explainError(e)+'. Проверяем журнал.';}
     finally{busy=false;}
   }
-  function clearResult(){
-    result='';resultSignature=null;sendAttempted=false;receiptWasPresent=false;review.value='';review.hidden=true;insert.disabled=copyResult.disabled=true;acknowledge.hidden=true;diagnostics.textContent='Готов к следующему запросу.';status.textContent='Результат отправлен. Ожидаем следующий ответ.';
+  function receiveResult(data){
+    result='AWB_RESULT\n'+JSON.stringify(data,null,2);resultSignature=relay.resultSignature(result);
+    receiptWasPresent=false;sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;
+    status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');
+  }
+  async function recoverResult(){
+    if(recovering||!pendingReceipt||!boundChat()||disposed)return;
+    recovering=true;
+    try{
+      const r=await msg({type:'recover',id:pendingReceipt});
+      if(!r?.ok){status.textContent='Не удалось восстановить результат: '+(r?.error||'нет связи')+'. Откройте сеанс заново; проверьте состояние файлов.';return;}
+      if(r.state==='done'){receiveResult(r.result);return;}
+      status.textContent=r.state==='pending'?'Операция ещё выполняется.':'Результат неизвестен или отозван. Не повторяйте изменения без проверки.';
+    }catch(e){status.textContent='Восстановление: '+explainError(e);}
+    finally{recovering=false;}
+  }
+  async function clearResult(){
+    if(acknowledging)return;
+    acknowledging=true;
+    try{
+      if(pendingReceipt){const r=await msg({type:'ackResult',id:pendingReceipt});if(!r?.ok)throw Error(r?.error||'Не удалось подтвердить получение');}
+      pendingReceipt=null;result='';resultSignature=null;sendAttempted=false;receiptWasPresent=false;review.value='';review.hidden=true;insert.disabled=copyResult.disabled=true;acknowledge.hidden=true;diagnostics.textContent='Готов к следующему запросу.';status.textContent='Результат отправлен. Ожидаем следующий ответ.';
+    }catch(e){status.textContent='Подтверждение результата: '+explainError(e);}
+    finally{acknowledging=false;}
   }
   function checkReceipt(){
-    if(!result||!boundChat()||receiptWasPresent||!resultSignature)return false;
+    if(!result||!boundChat()||!resultSignature)return false;
     const el=composer();
     if(el&&!empty(el))return false;
     if(!relay.hasReceipt(pageText(),resultSignature))return false;

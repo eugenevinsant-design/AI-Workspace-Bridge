@@ -1,6 +1,6 @@
 'use strict';
 (async()=>{
-  if(location.origin!=='http://127.0.0.1:18761')return;
+  if(location.protocol!=='http:'||location.hostname!=='127.0.0.1'||!location.port)return;
   const match=location.pathname.match(/^\/connect\/([a-f0-9]{64})$/);
   if(!match&&location.pathname!=='/connect')return;
   const ticket=match?.[1]||(/^#[a-f0-9]{64}$/.test(location.hash)?location.hash.slice(1):null);

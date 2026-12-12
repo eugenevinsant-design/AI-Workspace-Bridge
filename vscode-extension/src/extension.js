@@ -35,7 +35,7 @@ function activate(context){
       const ticket=selectedSession.issueTicket(extensionId,{autoExchange,conversation});
       if(conversation)await context.workspaceState.update('awb.lastConversation',conversation);
       if(session!==selectedSession)return;
-      if(process.platform==='win32'){await openEdge(extensionId,ticket);channel.appendLine('Microsoft Edge launched directly');}
+      if(process.platform==='win32'){await openEdge(extensionId,ticket,{port:selectedSession.port});channel.appendLine('Microsoft Edge launched directly');}
       else{const ok=await vscode.env.openExternal(vscode.Uri.parse('http://127.0.0.1:'+selectedSession.port+'/connect-direct/'+ticket));if(!ok)throw Error('Browser did not open');}
     }catch(e){vscode.window.showErrorMessage('Open ChatGPT failed: '+e.message);}
     finally{opening=false;}
@@ -59,7 +59,7 @@ function activate(context){
       const root=vscode.workspace.workspaceFolders[0].uri.fsPath;
       starting=true;
       try{
-        session=await startServer({root,onConversation:async id=>{if(context.workspaceState.get('awb.lastConversation')!==id){await context.workspaceState.update('awb.lastConversation',id);refresh();}},canAccess:()=>vscode.workspace.isTrusted&&!vscode.env.remoteName&&vscode.workspace.workspaceFolders?.length===1&&vscode.workspace.workspaceFolders[0].uri.fsPath===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
+        session=await startServer({root,port:0,onConversation:async id=>{if(context.workspaceState.get('awb.lastConversation')!==id){await context.workspaceState.update('awb.lastConversation',id);refresh();}},canAccess:()=>vscode.workspace.isTrusted&&!vscode.env.remoteName&&vscode.workspace.workspaceFolders?.length===1&&vscode.workspace.workspaceFolders[0].uri.fsPath===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
           if(!vscode.workspace.isTrusted||vscode.workspace.workspaceFolders?.length!==1||vscode.workspace.workspaceFolders[0].uri.fsPath!==root)return false;
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
