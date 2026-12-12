@@ -18,7 +18,7 @@ function extract(doc){
   // Prefer innermost role-marked message when wrappers also carry roles.
   const turns=all.filter(el=>!all.some(other=>other!==el&&el.contains(other)));
   const last=turns[turns.length-1];
-  if(!last)return {calls:[],state:'no-turns'};
+  if(!last)return extractUnverified(root);
   const role=last.getAttribute('data-message-author-role')||last.getAttribute('data-turn')||last.getAttribute('data-testid')?.replace(/-message$/,'');
   if(role!=='assistant')return {calls:[],state:'waiting-assistant'};
   const found=new Map();
@@ -34,6 +34,19 @@ function extract(doc){
   }
   const calls=Array.from(found.values());
   return {calls,state:calls.length===1?'ready':calls.length>1?'multiple':'no-json'};
+}
+// UI without role attributes: a rendered code block can be offered for a
+// user-initiated transfer only. Never infer that it came from the assistant.
+function extractUnverified(root){
+  const found=new Map();
+  for(const block of root.querySelectorAll('pre code,pre')){
+    if(typeof block.getClientRects==='function'&&!block.getClientRects().length)continue;
+    const c=parse(block.textContent||'')||parse(block.innerText||'');
+    if(c)found.set(JSON.stringify(c),c);
+  }
+  const calls=Array.from(found.values());
+  if(!calls.length)return {calls:[],state:'no-turns'};
+  return {calls,state:'unverified'};
 }
 function conversationId(path){
   return typeof path==='string'?path.match(/^\/c\/([^/]+)\/?$/)?.[1]||null:null;

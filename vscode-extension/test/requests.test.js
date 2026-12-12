@@ -37,3 +37,21 @@ test('automatic first call requires the original setup message',()=>{
   assert.equal(hasSetup(fixture('user',[],'first instruction'),'first instruction'),true);
   assert.equal(hasSetup(fixture('user',[],'another message'),'first instruction'),false);
 });
+
+test('role-free rendering is discovered but explicitly marked unverified',()=>{
+  const doc={querySelector:()=>null,querySelectorAll:s=>s==='pre code,pre'?[{textContent:sample},{textContent:sample}]:[]};
+  const r=extract(doc);
+  assert.equal(r.state,'unverified');
+  assert.equal(r.calls.length,1);
+  assert.equal(r.calls[0].action,'list_files');
+});
+test('role-free rendering ignores invalid and hidden code blocks',()=>{
+  const doc={querySelector:()=>null,querySelectorAll:s=>s==='pre code,pre'?[{textContent:sample,getClientRects:()=>[]},{textContent:'not JSON'}]:[]};
+  assert.equal(extract(doc).state,'no-turns');
+});
+test('role-free rendering offers multiple calls for explicit selection',()=>{
+  const doc={querySelector:()=>null,querySelectorAll:s=>s==='pre code,pre'?[{textContent:sample},{textContent:sample.replace('example','another')}]:[]};
+  const r=extract(doc);
+  assert.equal(r.state,'unverified');
+  assert.equal(r.calls.length,2);
+});
