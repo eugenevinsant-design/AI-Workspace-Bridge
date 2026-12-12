@@ -7,11 +7,15 @@
   // This panel is injected only in the dedicated paired tab.
   const host=document.createElement('div');host.style.cssText='position:fixed;right:16px;bottom:110px;z-index:2147483646;width:320px;max-width:90vw;pointer-events:auto';
   const shadow=host.attachShadow({mode:'closed'});
-  const style=document.createElement('style');style.textContent=':host{font:13px system-ui}section{background:#10242e;color:#eef7ff;border:1px solid #269c9b;border-radius:12px;padding:12px;box-shadow:0 6px 24px #0005}h3{margin:0 0 8px;color:#75efcf;font-size:15px}p{margin:8px 0;overflow-wrap:anywhere}button{background:#14776d;color:white;border:0;border-radius:6px;padding:7px;margin:3px;cursor:pointer}button:disabled{opacity:.5;cursor:default}textarea{width:100%;box-sizing:border-box;min-height:110px;max-height:200px;background:#142f3b;color:white;resize:vertical}label{display:block;cursor:pointer;margin:4px 0}section{max-height:70vh;overflow:auto}input[type=checkbox]{appearance:auto;pointer-events:auto;cursor:pointer}button,input,textarea,select{pointer-events:auto}';
+  const style=document.createElement('style');style.textContent=':host{font:13px system-ui}section{background:#10242e;color:#eef7ff;border:1px solid #269c9b;border-radius:12px;padding:12px;box-shadow:0 6px 24px #0005}h3{margin:0 0 8px;color:#75efcf;font-size:15px}p{margin:8px 0;overflow-wrap:anywhere}button{background:#14776d;color:white;border:0;border-radius:6px;padding:7px;margin:3px;cursor:pointer}button:disabled{opacity:.5;cursor:default}textarea{width:100%;box-sizing:border-box;min-height:110px;max-height:200px;background:#142f3b;color:white;resize:vertical}label{display:block;cursor:pointer;margin:4px 0}section{max-height:70vh;overflow:auto}input[type=checkbox]{appearance:auto;pointer-events:auto;cursor:pointer}button,input,textarea,select{pointer-events:auto}[hidden]{display:none!important}.awb-header{display:flex;align-items:center;justify-content:space-between;gap:6px}.awb-header h3{margin:0;min-width:0;overflow-wrap:anywhere}.awb-header button{flex:none;min-width:30px;font-size:19px;line-height:20px;margin:0;padding:4px 8px}section[data-collapsed="true"]{padding:9px 10px}section[data-collapsed="true"]>p{margin:5px 0 0;font-size:12px;max-height:3em;overflow:auto}';
   shadow.append(style);const section=document.createElement('section');shadow.append(section);document.body.append(host);
-  const node=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;section.append(e);return e;};
-  node('h3','AI Workspace Bridge '+chrome.runtime.getManifest().version+' · Connected');
-  const status=node('p',hello.resume?'Восстанавливаем подключение к выбранному диалогу.':'Ожидание запроса ChatGPT');
+  const header=document.createElement('div');header.className='awb-header';section.append(header);
+  const title=document.createElement('h3');title.textContent='AI Workspace Bridge '+chrome.runtime.getManifest().version;header.append(title);
+  const collapse=document.createElement('button');collapse.type='button';collapse.setAttribute('aria-controls','awb-panel-controls');header.append(collapse);
+  const status=document.createElement('p');status.textContent=hello.resume?'Восстанавливаем подключение к выбранному диалогу.':'Подключено. Ожидание запроса ChatGPT';section.append(status);
+  const body=document.createElement('div');body.id='awb-panel-controls';section.append(body);
+  globalThis.AWBPanel.bindCollapse({host,section,body,button:collapse,storage:chrome.storage.local});
+  const node=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;body.append(e);return e;};
   const setup=node('button','Вставить инструкцию');setup.hidden=!hello.prompt;
   const copySetup=node('button','Копировать инструкцию');copySetup.hidden=!hello.prompt;
   const autoLabel=node('label','Автоматически передавать запросы в VS Code с учётом разрешений');
@@ -32,12 +36,12 @@
   for(const name of ['click','pointerdown','pointerup','keydown','keyup','change'])section.addEventListener(name,e=>e.stopPropagation());
   const run=node('button','Передать запрос');run.disabled=true;
   const manual=node('button','Ввести JSON вручную');
-  const manualInput=document.createElement('textarea');manualInput.placeholder='Вставьте JSON из ответа ChatGPT';manualInput.hidden=true;section.append(manualInput);
+  const manualInput=document.createElement('textarea');manualInput.placeholder='Вставьте JSON из ответа ChatGPT';manualInput.hidden=true;body.append(manualInput);
   const manualRun=node('button','Проверить и передать JSON');manualRun.hidden=true;
   const diagnostics=node('p','');
-  const selectCall=document.createElement('select');selectCall.hidden=true;selectCall.style.cssText='max-width:100%;margin:4px 0';section.append(selectCall);
-  const callPreview=document.createElement('textarea');callPreview.readOnly=true;callPreview.hidden=true;section.append(callPreview);
-  const review=document.createElement('textarea');review.readOnly=true;review.hidden=true;section.append(review);
+  const selectCall=document.createElement('select');selectCall.hidden=true;selectCall.style.cssText='max-width:100%;margin:4px 0';body.append(selectCall);
+  const callPreview=document.createElement('textarea');callPreview.readOnly=true;callPreview.hidden=true;body.append(callPreview);
+  const review=document.createElement('textarea');review.readOnly=true;review.hidden=true;body.append(review);
   const insert=node('button','Вставить результат в чат');insert.disabled=true;
   const copyResult=node('button','Копировать результат');copyResult.disabled=true;
   const acknowledge=node('button','Результат уже отправлен');acknowledge.hidden=true;
