@@ -24,8 +24,9 @@ function activate(context){
         session=await startServer({root,audit:s=>channel.appendLine(`${new Date().toISOString()} ${s}`),approve:async call=>{
           if(!vscode.workspace.isTrusted||vscode.workspace.workspaceFolders?.length!==1||vscode.workspace.workspaceFolders[0].uri.fsPath!==root)return false;
           const detail=JSON.stringify(call.arguments,null,2);
+          const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
           const danger=call.action.startsWith('run_')?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
-          const answer=await vscode.window.showWarningMessage(`AI Bridge: ${call.action}`,{modal:true,detail:`Workspace: ${root}\n${detail}${danger}`},'Allow once');return answer==='Allow once';
+          const answer=await vscode.window.showWarningMessage(`AI Bridge: ${call.action}`,{modal:true,detail:`Workspace: ${root}\n${detail}${danger}${returnNotice}`},'Allow once');return answer==='Allow once';
         },terminal:(command,cwd)=>{const t=vscode.window.createTerminal({name:'AI Bridge (approved)',cwd});t.show();t.sendText(command,true);}});
         channel.appendLine(`Listening on 127.0.0.1:${session.port}`); refresh();
         vscode.window.showInformationMessage('Bridge started. Open ChatGPT from the AI Workspace Bridge sidebar.');

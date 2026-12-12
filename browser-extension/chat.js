@@ -16,6 +16,13 @@
   const copySetup=node('button','Копировать инструкцию');copySetup.hidden=!hello.prompt;
   const autoLabel=node('label','Автоматически передавать запросы на подтверждение в VS Code');
   const auto=document.createElement('input');auto.type='checkbox';auto.checked=true;autoLabel.prepend(auto);
+  function toggle(label,checked){
+    const l=node('label',label), input=document.createElement('input');
+    input.type='checkbox';input.checked=checked;l.prepend(input);return input;
+  }
+  const autoUnknown=toggle('Автопередача JSON с меткой сессии, даже если автор не определён',hello.autoUnverified===true);
+  const autoReturn=toggle('Автоматически отправлять результаты в ChatGPT (включая код и вывод команд)',hello.autoReturn===true);
+  const enableAll=node('button','Включить полный автообмен');
   const run=node('button','Передать запрос');run.disabled=true;
   const manual=node('button','Ввести JSON вручную');
   const manualInput=document.createElement('textarea');manualInput.placeholder='Вставьте JSON из ответа ChatGPT';manualInput.hidden=true;section.append(manualInput);
@@ -26,17 +33,36 @@
   const review=document.createElement('textarea');review.readOnly=true;review.hidden=true;section.append(review);
   const insert=node('button','Вставить результат в чат');insert.disabled=true;
   const copyResult=node('button','Копировать результат');copyResult.disabled=true;
+  const acknowledge=node('button','Результат уже отправлен');acknowledge.hidden=true;
   const disconnect=node('button','Отключить');
   let pending=null,busy=false,result='',seen=new Set(hello.seen||[]),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!hello.bootstrapPending,disposed=false;
-  const editor=globalThis.AWBComposer, requests=globalThis.AWBRequests;
+  const editor=globalThis.AWBComposer, requests=globalThis.AWBRequests, relay=globalThis.AWBRelay;
+  let prefBusy=false,autoSending=false,sendAttempted=false,receiptWasPresent=false,resultSignature=null,unverifiedAuto=false;
   let conversation=hello.conversation||null,manualOpen=false,unverifiedCalls=[],selectionKey='',selectedKey='';
   const currentConversation=()=>requests.conversationId(location.pathname);
   function sameChat(){return requests.canUseConversation(conversation,location.pathname);}
   function boundChat(){return Boolean(conversation&&conversation===currentConversation());}
   const composer=()=>editor.find(document);
-  const sendButton=()=>document.querySelector('button[data-testid="send-button"]:not([disabled])');
+  const sendButton=()=>relay.findSend(document,composer(),editor.visible);
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
   const empty=el=>editor.empty(el);
+  function pageText(){return (document.querySelector('main')||document.body).innerText||'';}
+  async function savePreferences(){
+    if(prefBusy||disposed)return;
+    prefBusy=true;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=true;
+    try{
+      const reply=await msg({type:'preferences',autoUnverified:autoUnknown.checked,autoReturn:autoReturn.checked});
+      if(!reply?.ok)throw Error(reply?.error||'Не удалось сохранить режим');
+      status.textContent=autoReturn.checked?'Автообмен включён. Каждая операция требует подтверждения VS Code.':'Автоматическая отправка результатов выключена.';
+    }catch(e){autoUnknown.checked=autoReturn.checked=false;status.textContent=String(e.message||e);}
+    finally{prefBusy=false;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=false;}
+  }
+  autoUnknown.addEventListener('change',savePreferences);
+  autoReturn.addEventListener('change',savePreferences);
+  enableAll.addEventListener('click',async()=>{
+    if(!window.confirm('Включить автообмен на эту сессию? JSON с меткой сессии будет автоматически передаваться на подтверждение VS Code. Одобренные операции могут отправить имена файлов, исходный код и вывод команд в ChatGPT. Не одобряйте работу с конфиденциальными данными.'))return;
+    auto.checked=autoUnknown.checked=autoReturn.checked=true;await savePreferences();
+  });
   const put=text=>!generating()&&editor.put(document,text);
   let settingUp=false;
   async function setupChat(){
@@ -51,7 +77,14 @@
       }
       const r=await msg({type:'bootstrapDone'});
       if(!r?.ok){status.textContent='Сессия истекла. Откройте ChatGPT из VS Code повторно.';return;}
-      initialized=true;bootstrap=null;setup.hidden=true;copySetup.hidden=true;review.hidden=true;status.textContent='Инструкция вставлена. Проверьте её и нажмите Enter.';
+      initialized=true;bootstrap=null;setup.hidden=true;copySetup.hidden=true;review.hidden=true;status.textContent='Инструкция вставлена. Если не отправится автоматически, нажмите Enter.';
+      // The fixed setup message contains no local project data.
+      for(let i=0;i<30;i++){
+        await new Promise(r=>setTimeout(r,150));
+        const el=composer(),button=sendButton();
+        if(disposed||location.pathname!=='/'||!el||!editor.matches(el,instruction)||generating())break;
+        if(button){button.click();status.textContent='Инструкция передана на отправку.';break;}
+      }
     }finally{settingUp=false;}
   }
   setup.addEventListener('click',()=>setupChat().catch(e=>status.textContent=e.message));
@@ -72,7 +105,7 @@
   }
   if(bootstrap)initialize().catch(e=>status.textContent=e.message);
   function clearCandidate(){
-    pending=null;run.disabled=true;candidateKey='';selectionKey='';selectedKey='';unverifiedCalls=[];
+    pending=null;run.disabled=true;candidateKey='';selectionKey='';selectedKey='';unverifiedCalls=[];unverifiedAuto=false;
     selectCall.hidden=true;callPreview.hidden=true;callPreview.value='';
   }
   function showUnverified(calls){
@@ -102,20 +135,32 @@
   function detect(){
     if(!initialized||disposed)return;
     if(!sameChat()){clearCandidate();diagnostics.textContent=conversation?'Разговор изменился. Вернитесь в связанный чат или откройте новую сессию из VS Code.':'Ожидаем создание разговора.';return;}
-    if(busy||result||manualOpen)return;
+    if(busy||manualOpen||prefBusy)return;
+    if(result){if(!checkReceipt()&&autoReturn.checked&&!autoSending&&!sendAttempted)sendResult();return;}
     if(generating()){clearCandidate();diagnostics.textContent='ChatGPT формирует ответ…';return;}
     const {calls,state}=requests.extract(document);
     const fresh=calls.filter(c=>!seen.has(c.id));
-    if(state==='unverified'){if(fresh.length)showUnverified(fresh);else{clearCandidate();diagnostics.textContent='Нет новых JSON-запросов.';}return;}
+    if(state==='unverified'){
+      if(!fresh.length){clearCandidate();diagnostics.textContent='Нет новых JSON-запросов.';return;}
+      showUnverified(fresh);
+      const c=relay.autoCandidate(fresh,seen,hello.prefix);
+      // Do not guess if multiple candidates remain or the user has not enabled this mode.
+      if(auto.checked&&autoUnknown.checked&&fresh.length===1&&c){
+        const k=currentConversation()+':'+JSON.stringify(c);
+        if(k!==candidateKey){candidateKey=k;stableSince=Date.now();return;}
+        if(Date.now()-stableSince>=1500){pending=c;unverifiedAuto=true;execute();}
+      }
+      return;
+    }
     if(selectionKey)clearCandidate();
     diagnostics.textContent=state==='no-turns'?'Разметка сообщений не распознана. Можно передать JSON вручную.':state==='waiting-assistant'?'Ожидаем ответ ChatGPT.':state==='multiple'?'Найдено несколько запросов; автоматическая передача отключена.':state==='no-json'?'В последнем ответе JSON не найден.':'JSON найден: '+calls.length;
-    if(calls.length!==1||fresh.length!==1){pending=null;run.disabled=true;candidateKey='';return;}
+    if(calls.length!==1||fresh.length!==1){clearCandidate();return;}
     const c=fresh[0], k=currentConversation()+':'+JSON.stringify(c);
     if(k!==candidateKey){candidateKey=k;stableSince=Date.now();pending=null;run.disabled=true;return;}
     if(Date.now()-stableSince<1000)return;
     pending=c;run.disabled=false;status.textContent='Запрос: '+c.action+' · '+c.id;
     callPreview.hidden=false;callPreview.value=JSON.stringify(c,null,2);
-    if(auto.checked&&(conversation||requests.hasSetup(document,hello.instruction)))execute();
+    if(auto.checked&&relay.samePrefix(c,hello.prefix)&&(conversation||requests.hasSetup(document,hello.instruction)))execute();
     else if(auto.checked&&!conversation)diagnostics.textContent='JSON найден. Для первой привязки нажмите «Передать запрос» (инструкция не подтверждена в DOM).';
   }
   manual.addEventListener('click',()=>{
@@ -129,17 +174,67 @@
     pending=c;manualOpen=false;manualInput.value='';manualInput.hidden=true;manualRun.hidden=true;execute();
   });
   async function execute(){
-    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending;clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
-    try{const r=await msg({type:'call',call:c,conversation:target});if(!r?.ok){seen.add(c.id);status.textContent='Запрос не принят: '+(r?.error||'Bridge unavailable')+'. Повторите с новым id; не повторяйте операции записи вслепую.';return;}conversation=target;seen.add(c.id);result='AWB_RESULT\n'+JSON.stringify(r.result,null,2);review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;status.textContent='Проверьте результат перед отправкой в ChatGPT.';}
+    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending, automaticUnknown=unverifiedAuto;clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
+    try{const r=await msg({type:'call',call:c,conversation:target,unverifiedAuto:automaticUnknown});if(!r?.ok){seen.add(c.id);status.textContent='Запрос не принят: '+(r?.error||'Bridge unavailable')+'. Повторите с новым id; не повторяйте операции записи вслепую.';return;}conversation=target;seen.add(c.id);result='AWB_RESULT\n'+JSON.stringify(r.result,null,2);resultSignature=relay.resultSignature(result);receiptWasPresent=relay.hasReceipt(pageText(),resultSignature);sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');}
     catch(e){status.textContent='Ошибка: '+e.message;}
     finally{busy=false;}
   }
-  run.addEventListener('click',execute);
-  insert.addEventListener('click',()=>{if(!result||!boundChat())return;if(put(result)){result='';review.value='';review.hidden=true;insert.disabled=true;copyResult.disabled=true;status.textContent='Результат вставлен. Проверьте и нажмите Enter.';}else status.textContent='Очистите поле ввода чата, затем повторите.';});
+  function clearResult(){
+    result='';resultSignature=null;sendAttempted=false;receiptWasPresent=false;review.value='';review.hidden=true;insert.disabled=copyResult.disabled=true;acknowledge.hidden=true;diagnostics.textContent='Готов к следующему запросу.';status.textContent='Результат отправлен. Ожидаем следующий ответ.';
+  }
+  function checkReceipt(){
+    if(!result||!boundChat()||receiptWasPresent||!resultSignature)return false;
+    const el=composer();
+    if(el&&!empty(el))return false;
+    if(!relay.hasReceipt(pageText(),resultSignature))return false;
+    clearResult();return true;
+  }
+  async function sendResult(){
+    if(!result||!boundChat()||disposed||!autoReturn.checked||autoSending||sendAttempted||prefBusy||generating())return;
+    if(relay.possibleSecret(result)){
+      status.textContent='В результате возможны секреты. Автоотправка остановлена: требуется ручная проверка.';
+      sendAttempted=true;return;
+    }
+    const el=composer();
+    if(!el||(!empty(el)&&!editor.matches(el,result)))return;
+    autoSending=true;
+    try{
+      const permission=await msg({type:'canReturn',conversation});
+      if(!permission?.ok||!result||!boundChat()||disposed||!autoReturn.checked||generating())return;
+      const exact=result,current=composer();
+      if(!current||(!empty(current)&&!editor.matches(current,exact)))return;
+      if(!editor.matches(current,exact)&&!put(exact)){status.textContent='Не удалось вставить результат. Используйте кнопку вставки.';sendAttempted=true;return;}
+      for(let i=0;i<30;i++){
+        await new Promise(r=>setTimeout(r,150));
+        const input=composer(),button=sendButton();
+        if(disposed||!boundChat()||!autoReturn.checked||generating()||result!==exact||!input||!editor.matches(input,exact))return;
+        if(button){
+          // Mark before clicking; never retry automatically if the outcome is uncertain.
+          sendAttempted=true;button.click();
+          status.textContent='Результат передан на отправку. Проверяем его появление в разговоре.';return;
+        }
+      }
+      sendAttempted=true;status.textContent='Кнопка отправки не найдена. Проверьте поле чата и нажмите Enter.';
+    }catch(e){sendAttempted=true;status.textContent='Автовозврат остановлен: '+String(e.message||e);}
+    finally{autoSending=false;}
+  }
+  run.addEventListener('click',()=>{unverifiedAuto=false;execute();});
+  insert.addEventListener('click',()=>{
+    if(!result||!boundChat()||autoSending)return;
+    const el=composer();
+    if((el&&editor.matches(el,result))||put(result)){
+      sendAttempted=true;status.textContent='Результат вставлен. Проверьте и нажмите Enter.';
+    }else status.textContent='Дождитесь окончания ответа или очистите поле ввода, затем повторите.';
+  });
   copyResult.addEventListener('click',async()=>{
-    if(!result||!boundChat())return;
+    if(!result||!boundChat()||autoSending)return;
+    sendAttempted=true;
     try{await navigator.clipboard.writeText(result);status.textContent='Результат скопирован. Проверьте и вставьте в этот чат.';}
     catch{review.focus();review.select();status.textContent='Скопируйте выделенный результат Ctrl+C.';}
+  });
+  acknowledge.addEventListener('click',()=>{
+    if(!result||!boundChat()||autoSending)return;
+    if(window.confirm('Подтвердите, что именно этот AWB_RESULT уже отправлен в текущий чат. Повторно он отправляться не будет.'))clearResult();
   });
   const timer=setInterval(()=>{try{detect();}catch{diagnostics.textContent='Ошибка распознавания интерфейса. Используйте ручной ввод JSON.';}},700);
   disconnect.addEventListener('click',async()=>{disposed=true;clearInterval(timer);await msg({type:'disconnect'}).catch(()=>{});host.remove();});
