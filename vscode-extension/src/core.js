@@ -5,6 +5,9 @@ const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const MAX_FILE = 64 * 1024;
 const MAX_BODY = 128 * 1024;
+const MAX_SCAN_FILE=2*1024*1024;
+const {createJournal}=require('./journal');
+const {runGit,validateGit}=require('./git');
 const PORT = 18761;
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
 const deny = name => /^(?:\.|node_modules$|__pycache__$|venv$|secrets?$|credentials?$|id_(?:rsa|ed25519|ecdsa)$)/i.test(name) || /(?:\.(?:pem|key|pfx|p12|kdbx|pkl|pt|pth|cbm|zip|gz|sqlite|db)$|(?:^|[-_.])(?:token|secret|password|credential|api[-_]?key)(?:[-_.]|$))/i.test(name);
@@ -33,15 +36,15 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw Error('Expected arguments object');
   if (req.action === 'batch') {
-    if (Object.keys(a).join(',')!=='operations'||!Array.isArray(a.operations)||a.operations.length<1||a.operations.length>8) throw Error('Batch requires 1–8 operations');
+    if (Object.keys(a).join(',')!=='operations'||!Array.isArray(a.operations)||a.operations.length<1||a.operations.length>24) throw Error('Batch requires 1–24 operations');
     const operations=a.operations.map(op=>{
-      if(!op||!['list_files','read_file','write_file','create_directory','list_tree'].includes(op.action))throw Error('Batch supports file operations only');
+      if(!op||!['list_files','read_file','write_file','create_directory','list_tree','read_lines','search_code'].includes(op.action))throw Error('Batch supports file operations only');
       return validate(op);
     });
     const writes=new Set();
@@ -63,13 +66,31 @@ function validate(req) {
     if(parts(a.path).length>32)throw Error('Directory nesting exceeds 32');
     if(Object.keys(a).join(',')!=='path')throw Error('create_directory requires path only');
   }
-  if (['read_file','write_file'].includes(req.action)) parts(a.path);
+  if (['read_file','write_file','read_lines','rename_file','move_file','delete_file'].includes(req.action)) parts(a.path);
+  if(req.action==='read_lines'){
+    if(!Number.isInteger(a.start_line)||a.start_line<1||a.start_line>200000||!Number.isInteger(a.end_line)||a.end_line<a.start_line||a.end_line-a.start_line>999)throw Error('Line range must contain 1–1000 lines');
+  }
+  if(req.action==='search_code'){
+    parts(a.path??'.',true);text(a.query,200,'search query');if(!a.query.trim())throw Error('Nonempty literal search required');
+    if(a.max_matches!==undefined&&(!Number.isInteger(a.max_matches)||a.max_matches<1||a.max_matches>100))throw Error('max_matches must be 1–100');
+    if(a.case_sensitive!==undefined&&typeof a.case_sensitive!=='boolean')throw Error('case_sensitive must be boolean');
+  }
+  if(['rename_file','move_file','delete_file'].includes(req.action)){
+    if(typeof a.expected_sha256!=='string'||!/^[a-f0-9]{64}$/.test(a.expected_sha256))throw Error('Existing file SHA-256 required');
+    if(req.action!=='delete_file'){parts(a.destination);if(pathKey(a.path)===pathKey(a.destination))throw Error('Source and destination must differ');}
+    if(req.action==='rename_file'&&parentOf(a.path)!==parentOf(a.destination))throw Error('Use move_file to change directory');
+  }
+  if(['process_status','process_logs','stop_process'].includes(req.action)){
+    if(typeof a.job_id!=='string'||!/^[a-f0-9-]{36}$/.test(a.job_id))throw Error('Invalid job ID');
+    if(a.cursor!==undefined&&(!Number.isSafeInteger(a.cursor)||a.cursor<0))throw Error('Invalid log cursor');
+  }
+  if(req.action.startsWith('git_'))validateGit(req.action,a,parts);
   if (req.action === 'write_file') {
     text(a.content,MAX_FILE,'content');
     if (Buffer.byteLength(a.content) > MAX_FILE) throw Error('Content too large');
     if (a.expected_sha256 !== null && (typeof a.expected_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(a.expected_sha256))) throw Error('Expected existing file SHA-256 or null for a new file');
   }
-  if (req.action === 'run_process') {
+  if (req.action === 'run_process'||req.action==='start_process') {
     if (!EXECUTABLES.has(a.program) || !Array.isArray(a.args) || a.args.length > 40) throw Error('Unsupported executable or arguments');
     a.args.forEach(x => text(x,2048,'argument'));
     if (a.cwd !== undefined) parts(a.cwd,true);
@@ -77,17 +98,18 @@ function validate(req) {
   if (req.action === 'run_terminal') { text(a.command,4000,'command'); if (!a.command.trim() || /[\x00-\x1f]/.test(a.command)) throw Error('One visible command only'); if(a.cwd!==undefined) parts(a.cwd,true); }
   return {action:req.action, arguments:a};
 }
-async function readFile(file) {
-  const st = await fs.stat(file);
-  if (!st.isFile() || st.nlink > 1 || st.size > MAX_FILE) throw Error('Only regular text files up to 64 KiB');
+async function readText(file,limit=MAX_FILE) {
+  const st = await fs.lstat(file);
+  if (!st.isFile() || st.nlink > 1 || st.size > limit) throw Error('Only regular text files up to '+Math.floor(limit/1024)+' KiB');
   const buf = await fs.readFile(file);
-  if (buf.length > MAX_FILE || buf.includes(0)) throw Error('Not a small text file');
+  if (buf.length > limit || buf.includes(0)) throw Error('Not a supported text file');
   const content = new TextDecoder('utf-8',{fatal:true}).decode(buf);
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:ghp_|github_pat_|sk-)[A-Za-z0-9_-]{20,}/.test(content)) throw Error('Possible credential detected; refusing to read');
-  return {content,sha256:sha256(buf)};
+  return {content,sha256:sha256(buf),buf,mode:st.mode&0o777};
 }
+async function readFile(file){const {content,sha256}=await readText(file);return {content,sha256};}
 function isReadOnly(call){
-  return call.action==='list_files'||call.action==='list_tree'||call.action==='read_file'||(call.action==='batch'&&call.arguments.operations.every(isReadOnly));
+  return call.action==='list_files'||call.action==='list_tree'||call.action==='read_file'||call.action==='read_lines'||call.action==='search_code'||call.action==='process_status'||call.action==='process_logs'||(call.action==='batch'&&call.arguments.operations.every(isReadOnly));
 }
 const pathKey=p=>process.platform==='win32'?p.toLowerCase():p;
 const parentOf=p=>p.includes('/')?p.slice(0,p.lastIndexOf('/')):'.';
@@ -107,7 +129,7 @@ async function planDirectory(root,p,planned=new Set(),filePlans=new Set(),guard=
   }
   return planned;
 }
-async function createDirectory(root,p,guard){
+async function createDirectory(root,p,guard,journal){
   await planDirectory(root,p,new Set(),new Set(),guard);
   const a=parts(p),created=[];
   for(let i=1;i<=a.length;i++){
@@ -117,7 +139,7 @@ async function createDirectory(root,p,guard){
     if(!(await fs.lstat(parent)).isDirectory())throw Error('Parent is not a directory');
     const target=await resolve(root,rel,{create:true});
     assertGuard(guard);
-    try{await fs.mkdir(target);created.push(rel);}
+    try{await fs.mkdir(target);created.push(rel);if(journal)journal.directory(rel);}
     catch(e){if(e.code!=='EEXIST')throw e;}
     const checked=await resolve(root,rel);
     if(!(await fs.lstat(checked)).isDirectory())throw Error('Not a directory: '+rel);
@@ -166,7 +188,8 @@ async function preflightWrite(root,a,planned=new Set(),filePlans=new Set()){
   if(old.sha256!==a.expected_sha256)throw Error('File changed: '+a.path);
   filePlans.add(key);
 }
-async function performBatch(root,operations,terminal,guard){
+async function performBatch(root,operations,terminal,guard,services){
+  const journal=createJournal({root,resolve,readText,sha256,guard});
   const entries=[];let stopped=false,bytes=0;
   // Validate all write preconditions before touching any file. Individual writes
   // repeat their own checks. This is not a multi-file filesystem transaction.
@@ -180,7 +203,7 @@ async function performBatch(root,operations,terminal,guard){
     const item={index,action:op.action,path:op.arguments.path??'.'};
     if(stopped||!guard()){stopped=true;entries.push({...item,status:'skipped',error:'Earlier write failed or session changed'});continue;}
     try{
-      const output=await perform(root,op,terminal,guard);
+      const output=await perform(root,op,terminal,guard,services,journal);
       const entry={...item,status:'success',output};
       const n=Buffer.byteLength(JSON.stringify(entry));
       if(isReadOnly(op)&&bytes+n>96*1024){
@@ -191,13 +214,15 @@ async function performBatch(root,operations,terminal,guard){
       if(!isReadOnly(op))stopped=true;
     }
   }
-  return {entries,completed:entries.filter(e=>e.status==='success').length,total:operations.length,partial:entries.some(e=>e.status!=='success'),atomic:false};
+  let rollback=null;
+  if(stopped&&journal.size){rollback=await journal.rollback();for(const e of entries){if(e.status==='success'&&!isReadOnly(operations[e.index]))e.status=rollback.ok?'rolled_back':'rollback_uncertain';}}
+  return {entries,completed:entries.filter(e=>e.status==='success').length,total:operations.length,partial:entries.some(e=>e.status!=='success'),atomic:false,rollback};
 }
-async function perform(root, request, terminal, guard=()=>true) {
+async function perform(root, request, terminal, guard=()=>true,services={},journal=null) {
   const {action, arguments:a} = validate(request);
   if(!guard())throw Error('Session changed');
-  if(action==='batch')return performBatch(root,a.operations,terminal,guard);
-  if(action==='create_directory')return createDirectory(root,a.path,guard);
+  if(action==='batch')return performBatch(root,a.operations,terminal,guard,services);
+  if(action==='create_directory')return createDirectory(root,a.path,guard,journal);
   if(action==='list_tree')return listTree(root,a,guard);
   if (action === 'list_files') {
     const dir = await resolve(root,a.path??'.',{allowRoot:true});
@@ -206,11 +231,73 @@ async function perform(root, request, terminal, guard=()=>true) {
     return {entries:allowed.slice(0,200).map(x=>({name:x.name,type:x.isDirectory()?'directory':'file'})),truncated:allowed.length>200};
   }
   if (action === 'read_file') return readFile(await resolve(root,a.path));
+  if(action==='read_lines'){
+    const r=await readText(await resolve(root,a.path),MAX_SCAN_FILE),lines=r.content.split(/\r?\n/);
+    let selected=[],bytes=0;for(let i=a.start_line-1;i<Math.min(lines.length,a.end_line);i++){
+      const n=Buffer.byteLength(lines[i])+1;if(bytes+n>MAX_FILE-2048)break;selected.push(lines[i]);bytes+=n;
+    }
+    return {path:a.path,sha256:r.sha256,total_lines:lines.length,start_line:a.start_line,end_line:a.start_line+selected.length-1,content:selected.join('\n'),truncated:a.start_line+selected.length-1<Math.min(a.end_line,lines.length)};
+  }
+  if(action==='search_code'){
+    const tree=await listTree(root,{path:a.path??'.',depth:8,max_entries:500},guard),matches=[];
+    let scanned=0,skipped=0,bytes=0,truncated=tree.truncated||tree.depth_limited,outputBytes=0;
+    const query=a.case_sensitive?a.query:a.query.toLowerCase(),max=a.max_matches??50;
+    outer:for(const e of tree.entries){
+      if(e.type!=='file')continue;assertGuard(guard);
+      try{
+        const file=await resolve(root,e.path),st=await fs.lstat(file);
+        if(st.size>MAX_SCAN_FILE||bytes+st.size>8*1024*1024){skipped++;truncated=true;continue;}
+        bytes+=st.size;
+        const r=await readText(file,MAX_SCAN_FILE);scanned++;
+        for(const [i,line] of r.content.split(/\r?\n/).entries()){
+          if(!(a.case_sensitive?line:line.toLowerCase()).includes(query))continue;
+          const item={path:e.path,line:i+1,text:line.slice(0,500)};
+          outputBytes+=Buffer.byteLength(JSON.stringify(item));
+          if(matches.length>=max||outputBytes>48*1024){truncated=true;break outer;}matches.push(item);
+        }
+      }catch{skipped++;}
+    }
+    return {matches,scanned,skipped,truncated};
+  }
+  if(['rename_file','move_file','delete_file'].includes(action)){
+    const source=await resolve(root,a.path),r=await readText(source,MAX_FILE);
+    if(r.sha256!==a.expected_sha256)throw Error('File changed; read it again');
+    if(action==='delete_file'){
+      assertGuard(guard);
+      if(!services.trash)throw Error('Trash unavailable; deletion refused');
+      const current=await readText(await resolve(root,a.path));
+      if(current.sha256!==r.sha256)throw Error('File changed before deletion');
+      assertGuard(guard);await services.trash(source);
+      return {path:a.path,trashed:true,sha256:r.sha256};
+    }
+    const dest=await resolve(root,a.destination,{create:true});
+    assertGuard(guard);
+    // Exclusive create prevents replacing an existing destination on every OS.
+    await fs.writeFile(dest,r.buf,{flag:'wx',mode:r.mode});
+    const result={path:a.path,destination:a.destination,sha256:r.sha256};
+    try{
+      assertGuard(guard);
+      const old=await readText(await resolve(root,a.path));
+      const next=await readText(await resolve(root,a.destination));
+      if(old.sha256!==r.sha256||next.sha256!==r.sha256)throw Error('File changed during move');
+      assertGuard(guard);await fs.unlink(source);
+      return {...result,moved:true};
+    }catch(e){return {...result,moved:false,partial:true,error:'Destination created; source not removed: '+String(e.message||e)};}
+  }
+  if(['process_status','process_logs','stop_process'].includes(action)){
+    if(!services.jobs)throw Error('Process manager unavailable');assertGuard(guard);
+    return services.jobs[action==='process_status'?'status':action==='process_logs'?'logs':'stop'](a.job_id,a.cursor);
+  }
+  if(action.startsWith('git_')){
+    const checked=[];
+    if(action==='git_stage')for(const p of a.paths){const file=await resolve(root,p);await readText(file);checked.push(p);}
+    assertGuard(guard);return runGit(root,action,a,guard);
+  }
   if (action === 'write_file') {
     const file = await resolve(root,a.path,{create:a.expected_sha256===null});
-    if (a.expected_sha256 === null) {assertGuard(guard);await fs.writeFile(file,a.content,{flag:'wx',encoding:'utf8'});}
+    if (a.expected_sha256 === null) {assertGuard(guard);await fs.writeFile(file,a.content,{flag:'wx',encoding:'utf8'});if(journal)journal.file(a.path,null,sha256(a.content));}
     else {
-      const previous = await readFile(file);
+      const previous = await readText(file);
       if (previous.sha256 !== a.expected_sha256) throw Error('File changed; read it again before writing');
       const tmp = path.join(path.dirname(file), '.awb-' + crypto.randomBytes(12).toString('hex'));
       try {
@@ -220,6 +307,7 @@ async function perform(root, request, terminal, guard=()=>true) {
         if (again.sha256 !== a.expected_sha256) throw Error('File changed during write');
         assertGuard(guard);
         await fs.rename(tmp,file);
+        if(journal)journal.file(a.path,previous,sha256(a.content));
       } finally { await fs.unlink(tmp).catch(()=>{}); }
     }
     return {path:a.path,sha256:sha256(a.content)};
@@ -227,6 +315,7 @@ async function perform(root, request, terminal, guard=()=>true) {
   const cwd = await resolve(root,a.cwd??'.',{allowRoot:true});
   if (!(await fs.stat(cwd)).isDirectory()) throw Error('cwd must be a directory');
   assertGuard(guard);
+  if(action==='start_process'){if(!services.jobs)throw Error('Process manager unavailable');return services.jobs.start(a.program,a.args,cwd);}
   if (action === 'run_terminal') { if (!terminal) throw Error('Terminal unavailable'); terminal(a.command,cwd); return {started:true,note:'Visible terminal started; output is not captured automatically.'}; }
   return new Promise(resolveResult => {
     execFile(a.program,a.args,{cwd,shell:false,timeout:15000,maxBuffer:64*1024,windowsHide:true,encoding:'utf8'},(error,stdout,stderr)=>{

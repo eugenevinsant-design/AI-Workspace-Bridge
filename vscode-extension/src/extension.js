@@ -63,7 +63,7 @@ function activate(context){
           if(!vscode.workspace.isTrusted||vscode.workspace.workspaceFolders?.length!==1||vscode.workspace.workspaceFolders[0].uri.fsPath!==root)return false;
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
-          const danger=call.action.startsWith('run_')?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
+          const danger=(call.action.startsWith('run_')||call.action==='start_process'||call.action.startsWith('git_'))?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
           const readOnly=isReadOnly(call);
           let display=detail;
           if(call.action==='batch'&&!readOnly){
@@ -71,14 +71,14 @@ function activate(context){
             // No file is written until the explicit batch approval.
             const doc=await vscode.workspace.openTextDocument({language:'json',content:detail});
             await vscode.window.showTextDocument(doc,{preview:true,preserveFocus:false});
-            display=call.arguments.operations.map((op,i)=>(i+1)+'. '+op.action+' '+(op.arguments.path??'.')).join('\n')+'\n\nПроверьте полный JSON в открытом редакторе. Пакет выполняется последовательно и не является атомарной транзакцией.';
+            display=call.arguments.operations.map((op,i)=>(i+1)+'. '+op.action+' '+(op.arguments.path??'.')).join('\n')+'\n\nПроверьте полный JSON в открытом редакторе. Пакет выполняется последовательно. При ошибке изменения Bridge пытается восстановить снимки, если сессия действительна и файлы не изменились извне. Это не атомарная транзакция.';
           }
           const scopeNotice=readOnly?'\n\n«Разрешить чтение на сессию» даёт связанному Bridge доступ ко всем разрешённым для чтения текстовым файлам и спискам папок этого проекта до нового подключения, остановки или отзыва. Эти данные могут автоматически отправляться в ChatGPT. Не используйте для конфиденциального проекта. Запись и команды требуют отдельного подтверждения.':'';
           const choices=readOnly?['Allow once','Разрешить чтение на сессию']:['Allow once'];
           const answer=await vscode.window.showWarningMessage('AI Bridge: '+call.action,{modal:true,detail:'Workspace: '+root+'\n'+display+danger+returnNotice+scopeNotice},...choices);
           if(readOnly&&answer==='Разрешить чтение на сессию')return 'read-session';
           return answer==='Allow once';
-        },terminal:(command,cwd)=>{const t=vscode.window.createTerminal({name:'AI Bridge (approved)',cwd});t.show();t.sendText(command,true);}});
+        },trash:async file=>vscode.workspace.fs.delete(vscode.Uri.file(file),{recursive:false,useTrash:true}),terminal:(command,cwd)=>{const t=vscode.window.createTerminal({name:'AI Bridge (approved)',cwd});t.show();t.sendText(command,true);}});
         channel.appendLine(`Listening on 127.0.0.1:${session.port}`); refresh();
         vscode.window.showInformationMessage('Bridge started. Open ChatGPT from the AI Workspace Bridge sidebar.');
       }catch(e){vscode.window.showErrorMessage('Bridge startup failed: '+e.message);}finally{starting=false;}

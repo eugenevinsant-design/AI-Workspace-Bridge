@@ -3,12 +3,13 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const {validConversation}=require('./conversation');
 const {createLedger}=require('./ledger');
+const {createJobs}=require('./jobs');
 const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
-function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
+function startServer({root,approve,terminal,trash,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null, ticketAutoExchange=false;
   let readGrant=false, grantEpoch=0, sessionConversation=null;
-  let ledger=createLedger();
+  let ledger=createLedger(),jobs=createJobs();
   function revokeReadAccess(){readGrant=false;grantEpoch++;ledger.withhold();audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
     let record=null;
@@ -86,7 +87,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onCo
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch))return send(403,{status:'error',error:'Session changed before operation'});
       if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
       if(autoApproved)audit(call.action+': approved by session read permission');
-      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch));
+      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch),{jobs,trash});
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': result withheld after session change');return send(403,{status:'error',error:'Session changed; result withheld'});}
       audit(call.action+': completed');
       send(200,{status:'success',name:call.action,output});
@@ -96,7 +97,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,onCo
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false,conversation=null}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');if(conversation!==null&&(!extensionId||!validConversation(conversation)))throw Error('Invalid resume conversation');revokeReadAccess();ledger=createLedger();sessionConversation=conversation;targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;sessionConversation=null;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false,conversation=null}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');if(conversation!==null&&(!extensionId||!validConversation(conversation)))throw Error('Invalid resume conversation');revokeReadAccess();ledger=createLedger();jobs.close();jobs=createJobs();sessionConversation=conversation;targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;jobs.close();revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;sessionConversation=null;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};
