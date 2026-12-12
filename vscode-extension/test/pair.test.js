@@ -14,10 +14,11 @@ test('pairing ticket is single use, replaces old tickets, requires extension ori
   const oldToken=s.token,first=s.issueTicket(),firstToken=s.token,second=s.issueTicket();
   assert.notEqual(oldToken,firstToken);assert.notEqual(firstToken,s.token);
   const old=await fetch(base+'/status',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Authorization:'Bearer '+firstToken},body:'{}'});assert.equal(old.status,401);
-  const page=await fetch(base+'/connect');assert.equal(page.status,200);assert.ok(!(await page.text()).includes(s.token));
+  const page=await fetch(base+'/connect/'+second);assert.equal(page.status,200);const html=await page.text();assert.ok(!html.includes(s.token));assert.ok(!html.includes(second));
   assert.equal((await pair(first)).status,401);
   assert.equal((await pair(second,'https://chatgpt.com')).status,403);
-  const accepted=await pair(second);assert.equal(accepted.status,200);assert.equal((await accepted.json()).token,s.token);
+  const missingHeader=await fetch(base+'/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:second})});assert.equal(missingHeader.status,403);
+  const accepted=await fetch(base+'/pair',{method:'POST',headers:{'Content-Type':'application/json','X-AWB-Pair':'1'},body:JSON.stringify({ticket:second})});assert.equal(accepted.status,200);assert.equal((await accepted.json()).token,s.token);
   assert.equal((await pair(second)).status,401);
   const status=await fetch(base+'/status',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Authorization:'Bearer '+s.token},body:'{}'});
   assert.equal(status.status,200);

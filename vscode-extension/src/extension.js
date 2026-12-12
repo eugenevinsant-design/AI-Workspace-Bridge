@@ -30,7 +30,7 @@ function activate(context){
     'awb.openChat':async()=>{
       if(!session)await commands['awb.start']();
       if(!session)return;
-      try{const ticket=session.issueTicket();const ok=await vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${session.port}/connect#${ticket}`));if(!ok)throw Error('Browser did not open');}catch(e){vscode.window.showErrorMessage('Open ChatGPT failed: '+e.message);}
+      try{const ticket=session.issueTicket();const ok=await vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${session.port}/connect/${ticket}`));if(!ok)throw Error('Browser did not open');}catch(e){vscode.window.showErrorMessage('Open ChatGPT failed: '+e.message);}
     }
   };
   const changed=new vscode.EventEmitter();

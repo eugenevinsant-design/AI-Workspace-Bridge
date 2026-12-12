@@ -11,7 +11,8 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
     try {
       if(!active) return send(404,{status:'error',error:'Not found'});
       if(req.headers.host!==`127.0.0.1:${server.address().port}`)return send(403,{status:'error',error:'Host rejected'});
-      if(req.method==='GET' && req.url==='/connect'){
+      if(req.method==='GET' && (req.url==='/connect'||/^\/connect\/[a-f0-9]{64}$/.test(req.url))){
+        audit('Browser opened connection page');
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"});
         return res.end('<!doctype html><meta charset="utf-8"><title>AI Workspace Bridge</title><h1>AI Workspace Bridge</h1><p>Connecting to ChatGPT. If this page stays open, install or reload the companion browser extension and click Open ChatGPT in VS Code again.</p>');
       }
@@ -22,10 +23,12 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
       if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) return send(415,{status:'error',error:'JSON required'});
       if(req.url==='/status')return send(200,{status:'success'});
       if(req.url==='/pair'){
-        if(!origin || !/^chrome-extension:\/\/[a-p]{32}$/.test(origin))return send(403,{status:'error',error:'Extension origin required'});
+        audit('Browser pairing request received');
+        // Chromium extension workers may omit Origin. Require a custom header in that case; ordinary web origins are rejected above, and no CORS preflight is allowed.
+        if(!origin && req.headers['x-awb-pair']!=='1'){audit('Pair rejected: missing extension header');return send(403,{status:'error',error:'Extension header required'});}
         let body='',n=0;for await(const chunk of req){n+=chunk.length;if(n>1024)return send(413,{status:'error',error:'Pair request too large'});body+=chunk.toString('utf8');}
         const offered=JSON.parse(body).ticket;
-        if(!ticket||Date.now()>expires||typeof offered!=='string'||offered.length!==64||!authorized('Bearer '+offered,ticket))return send(401,{status:'error',error:'Expired or invalid pairing ticket'});
+        if(!ticket||Date.now()>expires||typeof offered!=='string'||offered.length!==64||!authorized('Bearer '+offered,ticket)){audit('Pair rejected: invalid or expired ticket');return send(401,{status:'error',error:'Expired or invalid pairing ticket'});}
         ticket=null;expires=0;audit('Browser paired');
         return send(200,{status:'success',token});
       }
@@ -46,7 +49,7 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},port:server.address().port,issueTicket(){if(!active)throw Error('Bridge stopped');token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;return ticket;},stop(){active=false;ticket=null;expires=0;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},port:server.address().port,issueTicket(){if(!active)throw Error('Bridge stopped');token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;ticket=null;expires=0;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};

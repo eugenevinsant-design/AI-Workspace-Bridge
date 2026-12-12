@@ -6,17 +6,26 @@ async function get(id){return (await chrome.storage.session.get(key(id)))[key(id
 async function set(id,v){await chrome.storage.session.set({[key(id)]:v});}
 const inFlight=new Set();
 async function request(path,body,token){
-  const r=await fetch(ORIGIN+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
+  const r=await fetch(ORIGIN+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(path==='/pair'?{'X-AWB-Pair':'1'}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
   const data=await r.json();return {http:r.status,data};
 }
 function allowedChat(sender){try{return sender.frameId===0&&Number.isInteger(sender.tab?.id)&&new URL(sender.url).origin==='https://chatgpt.com';}catch{return false;}}
 function validCall(c){return c&&typeof c==='object'&&c.awb==='call'&&typeof c.id==='string'&&/^[a-zA-Z0-9_-]{1,80}$/.test(c.id)&&['list_files','read_file','write_file','run_process','run_terminal'].includes(c.action)&&c.arguments&&typeof c.arguments==='object'&&!Array.isArray(c.arguments)&&JSON.stringify(c).length<120000;}
-async function handle(m,sender){
-  const id=sender.tab?.id;
-  if(m.type==='pair'){
-    const u=new URL(sender.url||'http://invalid');
-    if(sender.frameId!==0||!Number.isInteger(id)||u.origin!==ORIGIN||u.pathname!=='/connect'||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid pairing source');
-    const {http,data}=await request('/pair',{ticket:m.ticket});
+const pairing=new Map();
+function parsePair(url){
+  try{
+    const u=new URL(url);
+    if(u.origin!==ORIGIN)return null;
+    const match=u.pathname.match(/^\/connect\/([a-f0-9]{64})$/);
+    if(match)return match[1];
+    if(u.pathname==='/connect'&&/^#[a-f0-9]{64}$/.test(u.hash))return u.hash.slice(1);
+  }catch{}
+  return null;
+}
+async function pairTab(id,ticket){
+  if(pairing.has(id))return pairing.get(id);
+  const work=(async()=>{
+    const {http,data}=await request('/pair',{ticket});
     if(http!==200||!/^[a-f0-9]{64}$/.test(data.token||''))throw Error(data.error||'Pairing rejected');
     const previous=await chrome.storage.session.get(null);
     const oldKeys=Object.keys(previous).filter(k=>k.startsWith('awb-tab-'));
@@ -24,6 +33,15 @@ async function handle(m,sender){
     await set(id,{token:data.token,bootstrap:true,seen:[],conversation:null});
     await chrome.tabs.update(id,{url:CHAT});
     return {ok:true};
+  })();
+  pairing.set(id,work);
+  try{return await work;}finally{pairing.delete(id);}
+}
+async function handle(m,sender){
+  const id=sender.tab?.id;
+  if(m.type==='pair'){
+    if(sender.frameId!==0||!Number.isInteger(id)||parsePair(sender.url)!==m.ticket||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid pairing source');
+    return pairTab(id,m.ticket);
   }
   if(!allowedChat(sender))throw Error('Unsupported sender');
   const session=await get(id);
@@ -57,3 +75,10 @@ async function handle(m,sender){
 chrome.runtime.onMessage.addListener((m,s,reply)=>{handle(m,s).then(reply,e=>reply({ok:false,error:String(e.message||e)}));return true;});
 chrome.tabs.onRemoved.addListener(id=>{chrome.storage.session.remove(key(id)).catch(()=>{});});
 chrome.action.onClicked.addListener(()=>chrome.tabs.create({url:chrome.runtime.getURL('bridge.html')}));
+
+// Fallback: observe completed loopback navigation even if page content scripts fail.
+chrome.tabs.onUpdated.addListener((id,change,tab)=>{
+  if(change.status!=='complete')return;
+  const ticket=parsePair(tab.url||'');
+  if(ticket)pairTab(id,ticket).catch(()=>console.warn('AI Workspace Bridge: pairing failed; reopen from VS Code.'));
+});
