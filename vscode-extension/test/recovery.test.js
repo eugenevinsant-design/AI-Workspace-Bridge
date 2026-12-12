@@ -1,0 +1,97 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const {perform,sha256,validate,previewEdit}=require('../src/core');
+const {openStore}=require('../src/store');
+const {startServer}=require('../src/server');
+const {editRange}=require('../src/patch');
+const {createJobs}=require('../src/jobs');
+const {execFileSync}=require('node:child_process');
+const op=(action,args)=>({action,arguments:args});
+async function fixture(t){
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'awb-recovery-'));
+  t.after(()=>fs.rm(base,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  const root=path.join(base,'project'),storage=path.join(base,'storage');
+  await fs.mkdir(root);return {root,storage,base};
+}
+test('line edits preserve surrounding lines and CRLF, and reject outdated hashes',async t=>{
+  const {root,storage}=await fixture(t);const old='\uFEFFa\r\nb\r\nc\r\n';
+  await fs.writeFile(path.join(root,'a.py'),old);
+  assert.equal(editRange(old,2,2,'X\nY'),'\uFEFFa\r\nX\r\nY\r\nc\r\n');
+  const checkpoints=(await openStore(storage,root)).checkpoints;
+  const call=op('edit_lines',{path:'a.py',start_line:2,end_line:2,replacement:'X\nY',expected_sha256:sha256(old)});
+  const preview=await previewEdit(root,call);assert.equal(preview.after,'\uFEFFa\r\nX\r\nY\r\nc\r\n');
+  await perform(root,call,undefined,()=>true,{checkpoints});
+  await assert.rejects(perform(root,call),/changed/);
+  const reopened=(await openStore(storage,root)).checkpoints;
+  const [checkpoint]=await reopened.list();assert.equal(checkpoint.files[0].sha256,sha256(old));
+  await perform(root,op('checkpoint_restore',{checkpoint_id:checkpoint.id,path:'a.py',expected_sha256:sha256(preview.after)}),undefined,()=>true,{checkpoints:reopened});
+  assert.equal(await fs.readFile(path.join(root,'a.py'),'utf8'),old);
+});
+test('gitignore is the only explicit hidden-file exception',async t=>{
+  const {root}=await fixture(t);
+  await perform(root,op('write_file',{path:'.gitignore',content:'build/\n',expected_sha256:null}));
+  assert.equal((await perform(root,op('read_file',{path:'.gitignore'}))).content,'build/\n');
+  for(const p of ['.env','.git/config','.gitignore/a','.awb_sync/a'])assert.throws(()=>validate(op('read_file',{path:p})));
+  assert.throws(()=>validate(op('create_directory',{path:'.gitignore'})));
+});
+test('persistent history and encrypted receipt remain scoped to project and conversation',async t=>{
+  const {root,storage,base}=await fixture(t),key=crypto.randomBytes(32),conv=crypto.randomUUID();
+  const first=await openStore(storage,root,{resultKey:key});
+  const event=await first.history.begin({id:'r-1',conversation:conv,action:'read_file'});
+  const body={status:'success',output:{content:'sample private source'}};
+  assert.equal(await first.history.saveResult(event,conv,body),true);
+  await first.history.finish(event,'completed',true);
+  const interrupted=await first.history.begin({id:'r-2',conversation:conv,action:'write_file'});
+  const next=await openStore(storage,root,{resultKey:key});
+  assert.deepEqual(await next.history.recover(event,conv),body);
+  await assert.rejects(next.history.recover(event,crypto.randomUUID()));
+  assert.equal((await next.history.list()).find(x=>x.event_id===interrupted).state,'pending_or_interrupted');
+  await assert.rejects((await openStore(storage,root)).history.recover(event,conv));
+  await assert.rejects((await openStore(storage,root,{resultKey:crypto.randomBytes(32)})).history.recover(event,conv));
+  const other=path.join(base,'other');await fs.mkdir(other);
+  await assert.rejects((await openStore(storage,other,{resultKey:key})).history.recover(event,conv));
+});
+test('directory changes require a fresh manifest, backup and explicit filesystem integration',async t=>{
+  const {root,storage}=await fixture(t);
+  await fs.mkdir(path.join(root,'src'));await fs.writeFile(path.join(root,'src','a.py'),'x');
+  const m=await perform(root,op('directory_manifest',{path:'src'}));
+  const checkpoints=(await openStore(storage,root)).checkpoints;
+  const services={checkpoints,moveDirectory:(a,b)=>fs.rename(a,b)};
+  await assert.rejects(perform(root,op('move_directory',{path:'src',destination:'lib',expected_sha256:'0'.repeat(64)}),undefined,()=>true,services),/changed/);
+  const moved=await perform(root,op('move_directory',{path:'src',destination:'lib',expected_sha256:m.sha256}),undefined,()=>true,services);
+  assert.equal(moved.moved,true);assert.equal(await fs.readFile(path.join(root,'lib','a.py'),'utf8'),'x');
+  assert.equal((await checkpoints.list())[0].files[0].path,'src/a.py');
+  await fs.writeFile(path.join(root,'lib','.env'),'hidden');
+  await assert.rejects(perform(root,op('directory_manifest',{path:'lib'})),/Blocked/);
+});
+test('Git switch, local push/pull and fast-forward merge',async t=>{
+  const {root,base}=await fixture(t),remote=path.join(base,'remote.git');
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,stdio:['ignore','pipe','pipe'],encoding:'utf8'}).trim();
+  git(root,'init','-b','main');git(root,'config','user.email','test@example.invalid');git(root,'config','user.name','AWB test');
+  await fs.writeFile(path.join(root,'a.txt'),'x');git(root,'add','a.txt');git(root,'commit','-m','initial');
+  git(base,'init','--bare',remote);git(root,'remote','add','origin',remote);
+  assert.equal((await perform(root,op('git_push',{remote:'origin',branch:'main'}))).exitCode,0);
+  assert.equal((await perform(root,op('git_pull',{remote:'origin',branch:'main'}))).exitCode,0);
+  assert.equal((await perform(root,op('git_branch',{name:'feature'}))).exitCode,0);
+  assert.equal((await perform(root,op('git_switch',{name:'feature'}))).exitCode,0);
+  await fs.writeFile(path.join(root,'a.txt'),'y');git(root,'add','a.txt');git(root,'commit','-m','feature');
+  assert.equal((await perform(root,op('git_switch',{name:'main'}))).exitCode,0);
+  assert.equal((await perform(root,op('git_merge',{name:'feature'}))).exitCode,0);
+  assert.equal(await fs.readFile(path.join(root,'a.txt'),'utf8'),'y');
+  assert.equal((await perform(root,op('git_conflicts',{}))).stdout.trim(),'');
+  await fs.writeFile(path.join(root,'a.txt'),'dirty');
+  await assert.rejects(perform(root,op('git_switch',{name:'feature'})),/existing changes/);
+});
+test('managed processes emit local logs and accept stdin',async t=>{
+  const {root}=await fixture(t);let streamed='';
+  const jobs=createJobs({timeout:5000,onLog:(_id,s)=>{streamed+=s;}});t.after(()=>jobs.close());
+  const j=jobs.start('node',['-e','process.stdin.once("data",b=>{console.log(b.toString().trim());process.exit(0)})'],root);
+  jobs.input(j.job_id,'hello\n');
+  for(let i=0;i<100&&jobs.status(j.job_id).state==='running';i++)await new Promise(r=>setTimeout(r,30));
+  assert.match(streamed,/hello/);assert.match(jobs.logs(j.job_id).text,/hello/);
+});
