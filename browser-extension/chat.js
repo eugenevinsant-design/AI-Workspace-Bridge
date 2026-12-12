@@ -48,7 +48,7 @@
   const disconnect=node('button','Отключить');
   let pending=null,busy=false,result='',seen=new Set(hello.seen||[]),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!hello.bootstrapPending,disposed=false;
   const editor=globalThis.AWBComposer, requests=globalThis.AWBRequests, relay=globalThis.AWBRelay;
-  let pendingReceipt=hello.pendingCall?.id||null,recovering=false,acknowledging=false;
+  let pendingReceipt=hello.pendingCall?.id||null,recovering=false,acknowledging=false,nextRecovery=0;
   let prefBusy=false,autoSending=false,sendAttempted=false,receiptWasPresent=false,resultSignature=null,unverifiedAuto=false;
   let conversation=hello.conversation||null,manualOpen=false,unverifiedCalls=[],selectionKey='',selectedKey='';
   const currentConversation=()=>requests.conversationId(location.pathname);
@@ -179,7 +179,7 @@
     if(!sameChat()){clearCandidate();diagnostics.textContent=conversation?'Разговор изменился. Вернитесь в связанный чат или откройте новую сессию из VS Code.':'Ожидаем создание разговора.';return;}
     if(busy||manualOpen||prefBusy||acknowledging)return;
     if(pendingReceipt&&!result){recoverResult();return;}
-    if(result){if(!checkReceipt()&&autoReturn.checked&&!autoSending&&!sendAttempted)sendResult();return;}
+    if(result){if(!checkReceipt()&&autoReturn.checked&&!autoSending&&!sendAttempted&&Date.now()>=nextRecovery)sendResult();return;}
     if(generating()){clearCandidate();diagnostics.textContent='ChatGPT формирует ответ…';return;}
     const {calls,state}=requests.extract(document);
     const fresh=calls.filter(freshId);
@@ -231,7 +231,7 @@
     status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');
   }
   async function recoverResult(){
-    if(recovering||!pendingReceipt||!boundChat()||disposed)return;
+    if(recovering||!pendingReceipt||!boundChat()||disposed||Date.now()<nextRecovery)return;
     recovering=true;
     try{
       const r=await msg({type:'recover',id:pendingReceipt});
@@ -239,7 +239,7 @@
       if(r.state==='done'){receiveResult(r.result,r.sendAttempted===true);return;}
       status.textContent=r.state==='pending'?'Операция ещё выполняется.':'Результат неизвестен или отозван. Не повторяйте изменения без проверки.';
     }catch(e){status.textContent='Восстановление: '+explainError(e);}
-    finally{recovering=false;}
+    finally{recovering=false;nextRecovery=Date.now()+2500;}
   }
   async function clearResult(){
     if(acknowledging)return;
@@ -268,7 +268,7 @@
     autoSending=true;
     try{
       const permission=await msg({type:'canReturn',conversation});
-      if(!permission?.ok){status.textContent='Автовозврат не разрешён или сессия недоступна. Проверьте подключение.';sendAttempted=true;return;}
+      if(!permission?.ok){status.textContent='Автовозврат недоступен. Проверьте подключение; повторная проверка не отправляет команду заново.';nextRecovery=Date.now()+5000;return;}
       if(!result||!boundChat()||disposed||!autoReturn.checked||generating())return;
       const exact=result,current=composer();
       if(!current||(!empty(current)&&!resultMatches(current,exact)))return;

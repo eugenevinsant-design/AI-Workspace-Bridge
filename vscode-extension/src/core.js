@@ -39,7 +39,7 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts','process_input','install_dependencies']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
@@ -98,9 +98,16 @@ function validate(req) {
     if(req.action!=='delete_file'){parts(a.destination);if(pathKey(a.path)===pathKey(a.destination))throw Error('Source and destination must differ');}
     if(req.action==='rename_file'&&parentOf(a.path)!==parentOf(a.destination))throw Error('Use move_file to change directory');
   }
-  if(['process_status','process_logs','stop_process'].includes(req.action)){
+  if(['process_status','process_logs','stop_process','process_input'].includes(req.action)){
     if(typeof a.job_id!=='string'||!/^[a-f0-9-]{36}$/.test(a.job_id))throw Error('Invalid job ID');
     if(a.cursor!==undefined&&(!Number.isSafeInteger(a.cursor)||a.cursor<0))throw Error('Invalid log cursor');
+  }
+  if(req.action==='process_input')text(a.text,4096,'stdin');
+  if(req.action==='start_process'&&a.timeout_minutes!==undefined&&(!Number.isInteger(a.timeout_minutes)||a.timeout_minutes<1||a.timeout_minutes>1440))throw Error('Timeout must be 1–1440 minutes');
+  if(req.action==='install_dependencies'){
+    if(!['python','python3','py'].includes(a.program))throw Error('Select Python interpreter');
+    parts(a.requirements);
+    if(a.cwd!==undefined)parts(a.cwd,true);
   }
   if(req.action.startsWith('git_'))validateGit(req.action,a,parts);
   if (req.action === 'write_file') {
@@ -361,8 +368,9 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
       return {...result,moved:true};
     }catch(e){return {...result,moved:false,partial:true,error:'Destination created; source not removed: '+String(e.message||e)};}
   }
-  if(['process_status','process_logs','stop_process'].includes(action)){
+  if(['process_status','process_logs','stop_process','process_input'].includes(action)){
     if(!services.jobs)throw Error('Process manager unavailable');assertGuard(guard);
+    if(action==='process_input')return services.jobs.input(a.job_id,a.text);
     return services.jobs[action==='process_status'?'status':action==='process_logs'?'logs':'stop'](a.job_id,a.cursor);
   }
   if(action.startsWith('git_')){
@@ -377,7 +385,10 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
   const cwd = await resolve(root,a.cwd??'.',{allowRoot:true});
   if (!(await fs.stat(cwd)).isDirectory()) throw Error('cwd must be a directory');
   assertGuard(guard);
-  if(action==='start_process'){if(!services.jobs)throw Error('Process manager unavailable');return services.jobs.start(a.program,a.args,cwd);}
+  if(action==='start_process'){if(!services.jobs)throw Error('Process manager unavailable');return services.jobs.start(a.program,a.args,cwd,{timeout:a.timeout_minutes===undefined?undefined:a.timeout_minutes*60000});}
+  if(action==='install_dependencies'){
+    if(!services.jobs)throw Error('Process manager unavailable');const requirements=await resolve(root,a.requirements);await readText(requirements);assertGuard(guard);return services.jobs.start(a.program,['-m','pip','install','-r',requirements],cwd);
+  }
   if (action === 'run_terminal') { if (!terminal) throw Error('Terminal unavailable'); terminal(a.command,cwd); return {started:true,note:'Visible terminal started; output is not captured automatically.'}; }
   return new Promise(resolveResult => {
     execFile(a.program,a.args,{cwd,shell:false,timeout:15000,maxBuffer:64*1024,windowsHide:true,encoding:'utf8'},(error,stdout,stderr)=>{

@@ -101,7 +101,7 @@ function activate(context){
           }
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
-          const danger=(call.action.startsWith('run_')||call.action==='start_process'||call.action.startsWith('git_'))?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
+          const danger=(call.action.startsWith('run_')||call.action==='start_process'||call.action==='install_dependencies'||call.action==='process_input'||call.action.startsWith('git_'))?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
           const readOnly=isReadOnly(call);
           let display=detail;
           if(call.action==='batch'&&!readOnly){
