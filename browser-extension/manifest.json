@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Workspace Bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Connect a dedicated ChatGPT tab to locally approved VS Code tools",
   "action": {
     "default_title": "Open AI Workspace Bridge"
@@ -34,6 +34,16 @@
         "chat.js"
       ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "connect.html"
+      ],
+      "matches": [
+        "http://127.0.0.1/*"
+      ]
     }
   ]
 }

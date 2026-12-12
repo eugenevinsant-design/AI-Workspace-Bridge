@@ -23,3 +23,20 @@ test('pairing ticket is single use, replaces old tickets, requires extension ori
   const status=await fetch(base+'/status',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Authorization:'Bearer '+s.token},body:'{}'});
   assert.equal(status.status,200);
 });
+
+test('direct browser pairing page is tied to a valid ticket and configured extension ID',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'awb-direct-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  const s=await startServer({root,port:0,approve:async()=>false});t.after(()=>s.stop());
+  const base='http://127.0.0.1:'+s.port, id='a'.repeat(32);
+  assert.throws(()=>s.issueTicket('invalid'),/Invalid browser extension ID/);
+  const old=s.issueTicket(id),ticket=s.issueTicket(id);
+  assert.equal((await fetch(base+'/connect-direct/'+old)).status,401);
+  const page=await fetch(base+'/connect-direct/'+ticket);assert.equal(page.status,200);
+  assert.match(page.headers.get('content-security-policy'),/script-src 'nonce-/);
+  const html=await page.text();assert.ok(html.includes('chrome-extension://'+id+'/connect.html'));assert.ok(!html.includes(ticket));assert.ok(!html.includes(s.token));
+  const pair=origin=>fetch(base+'/pair',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-AWB-Pair':'1'},body:JSON.stringify({ticket})});
+  assert.equal((await pair('chrome-extension://'+'b'.repeat(32))).status,403);
+  const accepted=await pair('chrome-extension://'+id);assert.equal(accepted.status,200);assert.equal((await accepted.json()).token,s.token);
+  assert.equal((await pair('chrome-extension://'+id)).status,401);
+});

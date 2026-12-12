@@ -39,6 +39,12 @@ async function pairTab(id,ticket){
 }
 async function handle(m,sender){
   const id=sender.tab?.id;
+  if(m.type==='pairEntry'){
+    const u=new URL(sender.url||'http://invalid');
+    if(sender.id!==chrome.runtime.id||sender.frameId!==0||!Number.isInteger(id)||u.protocol!=='chrome-extension:'||u.hostname!==chrome.runtime.id||u.pathname!=='/connect.html'||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid extension pairing page');
+    if(!(await chrome.permissions.contains({origins:['http://127.0.0.1/*','https://chatgpt.com/*']})))throw Error('Grant this extension access to localhost and chatgpt.com in browser settings, then reopen from VS Code.');
+    return pairTab(id,m.ticket);
+  }
   if(m.type==='pair'){
     if(sender.frameId!==0||!Number.isInteger(id)||parsePair(sender.url)!==m.ticket||!/^[a-f0-9]{64}$/.test(m.ticket||''))throw Error('Invalid pairing source');
     return pairTab(id,m.ticket);
