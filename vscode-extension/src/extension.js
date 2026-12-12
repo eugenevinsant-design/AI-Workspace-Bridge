@@ -21,12 +21,17 @@ function activate(context){
       const root=vscode.workspace.workspaceFolders[0].uri.fsPath;
       starting=true;
       try{
-        session=await startServer({root,audit:s=>channel.appendLine(`${new Date().toISOString()} ${s}`),approve:async call=>{
+        session=await startServer({root,canAccess:()=>vscode.workspace.isTrusted&&!vscode.env.remoteName&&vscode.workspace.workspaceFolders?.length===1&&vscode.workspace.workspaceFolders[0].uri.fsPath===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
           if(!vscode.workspace.isTrusted||vscode.workspace.workspaceFolders?.length!==1||vscode.workspace.workspaceFolders[0].uri.fsPath!==root)return false;
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
           const danger=call.action.startsWith('run_')?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
-          const answer=await vscode.window.showWarningMessage(`AI Bridge: ${call.action}`,{modal:true,detail:`Workspace: ${root}\n${detail}${danger}${returnNotice}`},'Allow once');return answer==='Allow once';
+          const readOnly=call.action==='list_files'||call.action==='read_file';
+          const scopeNotice=readOnly?'\n\n«Разрешить чтение на сессию» даёт связанному Bridge доступ ко всем разрешённым для чтения текстовым файлам и спискам папок этого проекта до нового подключения, остановки или отзыва. Эти данные могут автоматически отправляться в ChatGPT. Не используйте для конфиденциального проекта. Запись и команды требуют отдельного подтверждения.':'';
+          const choices=readOnly?['Allow once','Разрешить чтение на сессию']:['Allow once'];
+          const answer=await vscode.window.showWarningMessage('AI Bridge: '+call.action,{modal:true,detail:'Workspace: '+root+'\n'+detail+danger+returnNotice+scopeNotice},...choices);
+          if(readOnly&&answer==='Разрешить чтение на сессию')return 'read-session';
+          return answer==='Allow once';
         },terminal:(command,cwd)=>{const t=vscode.window.createTerminal({name:'AI Bridge (approved)',cwd});t.show();t.sendText(command,true);}});
         channel.appendLine(`Listening on 127.0.0.1:${session.port}`); refresh();
         vscode.window.showInformationMessage('Bridge started. Open ChatGPT from the AI Workspace Bridge sidebar.');
@@ -36,6 +41,7 @@ function activate(context){
     'awb.stop':()=>{session?.stop();session=null;refresh();vscode.window.showInformationMessage('Bridge stopped. Already started commands may still run.');},
     'awb.prompt':()=>vscode.env.clipboard.writeText(PROMPT),
     'awb.showLog':()=>channel.show(),
+    'awb.revokeRead':()=>{if(session){session.revokeReadAccess();refresh();vscode.window.showInformationMessage('Разрешение на чтение отозвано. Следующая операция снова потребует подтверждения.');}},
     'awb.configureBrowser':async()=>{if(await configureBrowser())vscode.window.showInformationMessage('Browser extension ID saved.');},
     'awb.openChat':async()=>{
       if(!session)await commands['awb.start']();
@@ -51,6 +57,7 @@ function activate(context){
     {label:'Открыть ChatGPT',cmd:'awb.openChat',icon:'link-external'},
     {label:session?'Сервер работает':'Сервер остановлен',cmd:session?'awb.showLog':'awb.start',icon:session?'check':'debug-start'},
     {label:'Настроить браузер',cmd:'awb.configureBrowser',icon:'settings-gear'},
+    {label:session?.readAccess?'Чтение разрешено · Отозвать':'Чтение требует подтверждения',cmd:session?.readAccess?'awb.revokeRead':'awb.showLog',icon:session?.readAccess?'unlock':'lock'},
     {label:'Остановить подключение',cmd:'awb.stop',icon:'debug-stop'},
     {label:'Журнал операций',cmd:'awb.showLog',icon:'output'}
   ],getTreeItem:item=>{const t=new vscode.TreeItem(item.label);t.iconPath=new vscode.ThemeIcon(item.icon);t.command={command:item.cmd,title:item.label};return t;}};

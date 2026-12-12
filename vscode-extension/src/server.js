@@ -2,9 +2,11 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const {PORT,MAX_BODY,validate,authorized,perform} = require('./core');
-function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
+function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null;
+  let readGrant=false, grantEpoch=0;
+  function revokeReadAccess(){readGrant=false;grantEpoch++;audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
     const send=(code,obj)=>{ if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
     let owns=false;
@@ -48,10 +50,18 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
       for await(const chunk of req){ size+=chunk.length;if(size>MAX_BODY){send(413,{status:'error',error:'Request too large'});return;}chunks.push(chunk); }
       const call=validate(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       audit(`${call.action}: requested`);
-      const accepted=await approve(call);
-      if(!active||!accepted||res.destroyed||!authorized(req.headers.authorization,token)){audit(`${call.action}: cancelled`);return send(403,{status:'error',error:'Not approved or session stopped'});}
+      const readOnly=call.action==='list_files'||call.action==='read_file';
+      const epoch=grantEpoch;
+      if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token))return send(403,{status:'error',error:'Workspace or session unavailable'});
+      const autoApproved=readOnly&&readGrant;
+      const decision=autoApproved?true:await approve(call);
+      const accepted=decision===true||(readOnly&&decision==='read-session');
+      if(!active||!canAccess()||!accepted||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': cancelled');return send(403,{status:'error',error:'Not approved or session stopped'});}
+      if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
+      if(autoApproved)audit(call.action+': approved by session read permission');
       const output=await perform(root,call,terminal);
-      audit(`${call.action}: completed`);
+      if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': result withheld after session change');return send(403,{status:'error',error:'Session changed; result withheld'});}
+      audit(call.action+': completed');
       send(200,{status:'success',name:call.action,output});
     } catch(e){audit('Request failed');send(400,{status:'error',error:String(e.message||e)});}
     finally{if(owns)busy=false;}
@@ -59,7 +69,7 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},port:server.address().port,issueTicket(extensionId=null){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');targetExtension=extensionId;token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;ticket=null;expires=0;targetExtension=null;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');revokeReadAccess();targetExtension=extensionId;token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};

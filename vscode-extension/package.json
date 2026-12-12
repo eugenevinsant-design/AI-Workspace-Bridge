@@ -2,7 +2,7 @@
   "name": "ai-workspace-bridge",
   "displayName": "AI Workspace Bridge",
   "description": "User-approved local workspace bridge for AI chat",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "eugenevinsant-design",
   "engines": {
     "vscode": "^1.90.0"
@@ -50,6 +50,10 @@
       {
         "command": "awb.configureBrowser",
         "title": "AI Workspace Bridge: Configure Browser Extension"
+      },
+      {
+        "command": "awb.revokeRead",
+        "title": "AI Workspace Bridge: Revoke Session Read Access"
       }
     ],
     "viewsContainers": {
