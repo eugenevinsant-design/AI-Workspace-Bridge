@@ -46,6 +46,8 @@
   const sendButton=()=>relay.findSend(document,composer(),editor.visible);
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
   const empty=el=>editor.empty(el);
+  const draftText=el=>el?.tagName==='TEXTAREA'?el.value:(el?.innerText??el?.textContent??'');
+  const resultMatches=(el,value)=>!!el&&(editor.matches(el,value)||relay.matchesResult(draftText(el),value));
   function pageText(){return (document.querySelector('main')||document.body).innerText||'';}
   async function savePreferences(){
     if(prefBusy||disposed)return;
@@ -196,18 +198,18 @@
       sendAttempted=true;return;
     }
     const el=composer();
-    if(!el||(!empty(el)&&!editor.matches(el,result)))return;
+    if(!el||(!empty(el)&&!resultMatches(el,result)))return;
     autoSending=true;
     try{
       const permission=await msg({type:'canReturn',conversation});
       if(!permission?.ok||!result||!boundChat()||disposed||!autoReturn.checked||generating())return;
       const exact=result,current=composer();
-      if(!current||(!empty(current)&&!editor.matches(current,exact)))return;
-      if(!editor.matches(current,exact)&&!put(exact)){status.textContent='Не удалось вставить результат. Используйте кнопку вставки.';sendAttempted=true;return;}
+      if(!current||(!empty(current)&&!resultMatches(current,exact)))return;
+      if(!resultMatches(current,exact)){put(exact);if(!resultMatches(composer(),exact)){status.textContent='Не удалось подтвердить точную вставку результата. Проверьте поле ввода.';sendAttempted=true;return;}}
       for(let i=0;i<30;i++){
         await new Promise(r=>setTimeout(r,150));
         const input=composer(),button=sendButton();
-        if(disposed||!boundChat()||!autoReturn.checked||generating()||result!==exact||!input||!editor.matches(input,exact))return;
+        if(disposed||!boundChat()||!autoReturn.checked||generating()||result!==exact||!input||!resultMatches(input,exact))return;
         if(button){
           // Mark before clicking; never retry automatically if the outcome is uncertain.
           sendAttempted=true;button.click();
@@ -222,8 +224,8 @@
   insert.addEventListener('click',()=>{
     if(!result||!boundChat()||autoSending)return;
     const el=composer();
-    if((el&&editor.matches(el,result))||put(result)){
-      sendAttempted=true;status.textContent='Результат вставлен. Проверьте и нажмите Enter.';
+    if(resultMatches(el,result)||put(result)||resultMatches(composer(),result)){
+      status.textContent=autoReturn.checked&&!sendAttempted?'Результат вставлен. Автоотправка продолжится.':'Результат вставлен. Проверьте и нажмите Enter.';
     }else status.textContent='Дождитесь окончания ответа или очистите поле ввода, затем повторите.';
   });
   copyResult.addEventListener('click',async()=>{

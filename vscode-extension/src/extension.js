@@ -1,6 +1,7 @@
 'use strict';
 const vscode=require('vscode');
 const {startServer}=require('./server');
+const {isReadOnly}=require('./core');
 const {openEdge}=require('./browser');
 let session=null, starting=false, channel;
 let refresh=()=>{};
@@ -26,10 +27,18 @@ function activate(context){
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
           const danger=call.action.startsWith('run_')?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
-          const readOnly=call.action==='list_files'||call.action==='read_file';
+          const readOnly=isReadOnly(call);
+          let display=detail;
+          if(call.action==='batch'&&!readOnly){
+            // Exact proposed contents are reviewable in a local untitled editor.
+            // No file is written until the explicit batch approval.
+            const doc=await vscode.workspace.openTextDocument({language:'json',content:detail});
+            await vscode.window.showTextDocument(doc,{preview:true,preserveFocus:false});
+            display=call.arguments.operations.map((op,i)=>(i+1)+'. '+op.action+' '+(op.arguments.path??'.')).join('\n')+'\n\nПроверьте полный JSON в открытом редакторе. Пакет выполняется последовательно и не является атомарной транзакцией.';
+          }
           const scopeNotice=readOnly?'\n\n«Разрешить чтение на сессию» даёт связанному Bridge доступ ко всем разрешённым для чтения текстовым файлам и спискам папок этого проекта до нового подключения, остановки или отзыва. Эти данные могут автоматически отправляться в ChatGPT. Не используйте для конфиденциального проекта. Запись и команды требуют отдельного подтверждения.':'';
           const choices=readOnly?['Allow once','Разрешить чтение на сессию']:['Allow once'];
-          const answer=await vscode.window.showWarningMessage('AI Bridge: '+call.action,{modal:true,detail:'Workspace: '+root+'\n'+detail+danger+returnNotice+scopeNotice},...choices);
+          const answer=await vscode.window.showWarningMessage('AI Bridge: '+call.action,{modal:true,detail:'Workspace: '+root+'\n'+display+danger+returnNotice+scopeNotice},...choices);
           if(readOnly&&answer==='Разрешить чтение на сессию')return 'read-session';
           return answer==='Allow once';
         },terminal:(command,cwd)=>{const t=vscode.window.createTerminal({name:'AI Bridge (approved)',cwd});t.show();t.sendText(command,true);}});

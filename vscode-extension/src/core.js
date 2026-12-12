@@ -33,11 +33,26 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw Error('Expected arguments object');
+  if (req.action === 'batch') {
+    if (Object.keys(a).join(',')!=='operations'||!Array.isArray(a.operations)||a.operations.length<1||a.operations.length>8) throw Error('Batch requires 1–8 operations');
+    const operations=a.operations.map(op=>{
+      if(!op||!['list_files','read_file','write_file'].includes(op.action))throw Error('Batch supports file operations only');
+      return validate(op);
+    });
+    const writes=new Set();
+    for(const op of operations.filter(op=>op.action==='write_file')){
+      const key=process.platform==='win32'?op.arguments.path.toLowerCase():op.arguments.path;
+      if(writes.has(key))throw Error('Duplicate write path in batch');
+      writes.add(key);
+    }
+    if(Buffer.byteLength(JSON.stringify(operations))>MAX_BODY-1024)throw Error('Batch input too large');
+    return {action:'batch',arguments:{operations}};
+  }
   if (req.action === 'list_files') parts(a.path ?? '.', true);
   if (['read_file','write_file'].includes(req.action)) parts(a.path);
   if (req.action === 'write_file') {
@@ -62,8 +77,47 @@ async function readFile(file) {
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:ghp_|github_pat_|sk-)[A-Za-z0-9_-]{20,}/.test(content)) throw Error('Possible credential detected; refusing to read');
   return {content,sha256:sha256(buf)};
 }
-async function perform(root, request, terminal) {
+function isReadOnly(call){
+  return call.action==='list_files'||call.action==='read_file'||(call.action==='batch'&&call.arguments.operations.every(isReadOnly));
+}
+async function preflightWrite(root,a){
+  const file=await resolve(root,a.path,{create:a.expected_sha256===null});
+  if(a.expected_sha256===null){
+    try{await fs.lstat(file);}catch(e){if(e.code==='ENOENT')return;throw e;}
+    throw Error('New file already exists: '+a.path);
+  }
+  const old=await readFile(file);
+  if(old.sha256!==a.expected_sha256)throw Error('File changed: '+a.path);
+}
+async function performBatch(root,operations,terminal,guard){
+  const entries=[];let stopped=false,bytes=0;
+  // Validate all write preconditions before touching any file. Individual writes
+  // repeat their own checks. This is not a multi-file filesystem transaction.
+  for(const op of operations){
+    if(!guard())throw Error('Session changed before batch');
+    if(op.action==='write_file')await preflightWrite(root,op.arguments);
+  }
+  for(const [index,op] of operations.entries()){
+    const item={index,action:op.action,path:op.arguments.path??'.'};
+    if(stopped||!guard()){stopped=true;entries.push({...item,status:'skipped',error:'Earlier write failed or session changed'});continue;}
+    try{
+      const output=await perform(root,op,terminal,guard);
+      const entry={...item,status:'success',output};
+      const n=Buffer.byteLength(JSON.stringify(entry));
+      if(op.action!=='write_file'&&bytes+n>96*1024){
+        entries.push({...item,status:'error',error:'Batch result exceeds 96 KiB; request this file separately'});
+      }else{entries.push(entry);bytes+=n;}
+    }catch(e){
+      entries.push({...item,status:'error',error:String(e.message||e)});
+      if(op.action==='write_file')stopped=true;
+    }
+  }
+  return {entries,completed:entries.filter(e=>e.status==='success').length,total:operations.length,partial:entries.some(e=>e.status!=='success'),atomic:false};
+}
+async function perform(root, request, terminal, guard=()=>true) {
   const {action, arguments:a} = validate(request);
+  if(!guard())throw Error('Session changed');
+  if(action==='batch')return performBatch(root,a.operations,terminal,guard);
   if (action === 'list_files') {
     const dir = await resolve(root,a.path??'.',{allowRoot:true});
     const all = await fs.readdir(dir,{withFileTypes:true});
@@ -101,4 +155,4 @@ function authorized(header,token) {
   const a=Buffer.from(header||''); const b=Buffer.from('Bearer '+token);
   return a.length===b.length && crypto.timingSafeEqual(a,b);
 }
-module.exports={PORT,MAX_BODY,MAX_FILE,sha256,validate,perform,authorized,resolve};
+module.exports={PORT,MAX_BODY,MAX_FILE,sha256,validate,perform,authorized,resolve,isReadOnly};

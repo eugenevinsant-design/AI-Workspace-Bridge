@@ -34,3 +34,17 @@ test('send button selection refuses stop, voice and ambiguous controls',()=>{
   assert.equal(r.findSend(doc([send,voice]),null,()=>true),send);
   assert.equal(r.findSend(doc([send,send]),null,()=>true),null);
 });
+
+test('result matching permits JSON formatting changes but not changed file content',()=>{
+  const a='AWB_RESULT\n'+JSON.stringify({id:'1',output:{content:'a b'}},null,2);
+  assert.equal(r.matchesResult('AWB_RESULT '+JSON.stringify({id:'1',output:{content:'a b'}}),a),true);
+  assert.equal(r.matchesResult('AWB_RESULT '+JSON.stringify({id:'1',output:{content:'ab'}}),a),false);
+  assert.equal(r.matchesResult('unrelated draft',a),false);
+});
+test('known submit id without label is accepted but voice or stop is rejected',()=>{
+  const b={id:'composer-submit-button',disabled:false,getAttribute:k=>k==='type'?'submit':null};
+  const doc={querySelectorAll:()=>[b]};
+  assert.equal(r.findSend(doc,null,()=>true),b);
+  b.getAttribute=k=>k==='aria-label'?'Voice mode':k==='type'?'submit':null;
+  assert.equal(r.findSend(doc,null,()=>true),null);
+});

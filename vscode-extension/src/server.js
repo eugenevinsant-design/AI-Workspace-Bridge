@@ -1,7 +1,7 @@
 'use strict';
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {PORT,MAX_BODY,validate,authorized,perform} = require('./core');
+const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
 function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null;
@@ -50,7 +50,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
       for await(const chunk of req){ size+=chunk.length;if(size>MAX_BODY){send(413,{status:'error',error:'Request too large'});return;}chunks.push(chunk); }
       const call=validate(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       audit(`${call.action}: requested`);
-      const readOnly=call.action==='list_files'||call.action==='read_file';
+      const readOnly=isReadOnly(call);
       const epoch=grantEpoch;
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token))return send(403,{status:'error',error:'Workspace or session unavailable'});
       const autoApproved=readOnly&&readGrant;
@@ -59,7 +59,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
       if(!active||!canAccess()||!accepted||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': cancelled');return send(403,{status:'error',error:'Not approved or session stopped'});}
       if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
       if(autoApproved)audit(call.action+': approved by session read permission');
-      const output=await perform(root,call,terminal);
+      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch));
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': result withheld after session change');return send(403,{status:'error',error:'Session changed; result withheld'});}
       audit(call.action+': completed');
       send(200,{status:'success',name:call.action,output});

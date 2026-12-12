@@ -7,7 +7,11 @@ function parse(raw){
   if(fenced)s=fenced[1].trim();
   try{
     const c=JSON.parse(s);
-    if(!c||Object.keys(c).sort().join(',')!=='action,arguments,awb,id'||c.awb!=='call'||typeof c.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(c.id)||!['list_files','read_file','write_file','run_process','run_terminal'].includes(c.action)||!c.arguments||typeof c.arguments!=='object'||Array.isArray(c.arguments))return null;
+    if(!c||Object.keys(c).sort().join(',')!=='action,arguments,awb,id'||c.awb!=='call'||typeof c.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(c.id)||!['list_files','read_file','write_file','run_process','run_terminal','batch'].includes(c.action)||!c.arguments||typeof c.arguments!=='object'||Array.isArray(c.arguments))return null;
+    if(c.action==='batch'){
+      const ops=c.arguments.operations;
+      if(Object.keys(c.arguments).join(',')!=='operations'||!Array.isArray(ops)||ops.length<1||ops.length>8||ops.some(op=>!op||Object.keys(op).sort().join(',')!=='action,arguments'||!['list_files','read_file','write_file'].includes(op.action)||!op.arguments||typeof op.arguments!=='object'||Array.isArray(op.arguments)))return null;
+    }
     return c;
   }catch{return null;}
 }
