@@ -8,14 +8,16 @@ const MAX_BODY = 128 * 1024;
 const MAX_SCAN_FILE=2*1024*1024;
 const {createJournal}=require('./journal');
 const {runGit,validateGit}=require('./git');
+const {editRange}=require('./patch');
+const {systemStatus}=require('./resources');
 const PORT = 18761;
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex');
-const deny = name => /^(?:\.|node_modules$|__pycache__$|venv$|secrets?$|credentials?$|id_(?:rsa|ed25519|ecdsa)$)/i.test(name) || /(?:\.(?:pem|key|pfx|p12|kdbx|pkl|pt|pth|cbm|zip|gz|sqlite|db)$|(?:^|[-_.])(?:token|secret|password|credential|api[-_]?key)(?:[-_.]|$))/i.test(name);
+const deny = name => name!=='.gitignore' && (/^(?:\.|node_modules$|__pycache__$|venv$|secrets?$|credentials?$|id_(?:rsa|ed25519|ecdsa)$)/i.test(name) || /(?:\.(?:pem|key|pfx|p12|kdbx|pkl|pt|pth|cbm|zip|gz|sqlite|db)$|(?:^|[-_.])(?:token|secret|password|credential|api[-_]?key)(?:[-_.]|$))/i.test(name));
 function parts(p, allowRoot = false) {
   if (allowRoot && (p === '.' || p === '')) return [];
   if (typeof p !== 'string' || !p || p.length > 1024 || /[\\:\x00-\x1f]/.test(p) || p.startsWith('/')) throw Error('Use a relative path with / separators');
   const a = p.split('/');
-  if (a.some(n => !n || n === '..' || n === '.' || /[. ]$/.test(n) || n.includes('~') || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(n) || deny(n))) throw Error('Blocked path');
+  if (a.some(n => !n || n === '..' || n === '.' || /[. ]$/.test(n) || n.includes('~') || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(n) || deny(n)) || a.slice(0,-1).includes('.gitignore')) throw Error('Blocked path');
   return a;
 }
 function inside(root, target) {
@@ -30,13 +32,14 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
     try { st = await fs.lstat(cur); }
     catch (e) { if (e.code === 'ENOENT' && create && i === a.length-1) return cur; throw e; }
     if (st.isSymbolicLink() || !inside(realRoot, await fs.realpath(cur))) throw Error('Symlinks and external paths are blocked');
+    if (a[i]==='.gitignore'&&!st.isFile())throw Error('Only the .gitignore file is allowed');
     if (i < a.length-1 && !st.isDirectory()) throw Error('Parent is not a directory');
   }
   return cur;
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
@@ -63,10 +66,25 @@ function validate(req) {
     if(a.max_entries!==undefined&&(!Number.isInteger(a.max_entries)||a.max_entries<1||a.max_entries>500))throw Error('Tree max_entries must be 1–500');
   }
   if (req.action === 'create_directory') {
+    if(parts(a.path).includes('.gitignore'))throw Error('Configuration file is not a directory');
     if(parts(a.path).length>32)throw Error('Directory nesting exceeds 32');
     if(Object.keys(a).join(',')!=='path')throw Error('create_directory requires path only');
   }
   if (['read_file','write_file','read_lines','rename_file','move_file','delete_file'].includes(req.action)) parts(a.path);
+  if(req.action==='edit_lines'){
+    parts(a.path);
+    if(!Number.isInteger(a.start_line)||a.start_line<1||!Number.isInteger(a.end_line)||a.end_line<a.start_line||a.end_line-a.start_line>999)throw Error('Line range must contain 1–1000 lines');
+    text(a.replacement,MAX_FILE,'replacement');
+    if(Buffer.byteLength(a.replacement)>MAX_FILE||!/^[a-f0-9]{64}$/.test(a.expected_sha256||''))throw Error('Replacement too large or missing SHA-256');
+  }
+  if(req.action==='checkpoint_create'){
+    if(!Array.isArray(a.paths)||a.paths.length<1||a.paths.length>24||new Set(a.paths).size!==a.paths.length)throw Error('Specify 1–24 unique file paths');
+    a.paths.forEach(p=>parts(p));
+  }
+  if(req.action==='checkpoint_restore'){
+    parts(a.path);
+    if(typeof a.checkpoint_id!=='string'||!/^[a-f0-9-]{36}$/.test(a.checkpoint_id)||!(a.expected_sha256===null||typeof a.expected_sha256==='string'&&/^[a-f0-9]{64}$/.test(a.expected_sha256)))throw Error('Invalid checkpoint ID or expected SHA-256');
+  }
   if(req.action==='read_lines'){
     if(!Number.isInteger(a.start_line)||a.start_line<1||a.start_line>200000||!Number.isInteger(a.end_line)||a.end_line<a.start_line||a.end_line-a.start_line>999)throw Error('Line range must contain 1–1000 lines');
   }
@@ -218,6 +236,38 @@ async function performBatch(root,operations,terminal,guard,services){
   if(stopped&&journal.size){rollback=await journal.rollback();for(const e of entries){if(e.status==='success'&&!isReadOnly(operations[e.index]))e.status=rollback.ok?'rolled_back':'rollback_uncertain';}}
   return {entries,completed:entries.filter(e=>e.status==='success').length,total:operations.length,partial:entries.some(e=>e.status!=='success'),atomic:false,rollback};
 }
+async function replaceText(root,a,content,previous,guard,services,journal){
+  const file=await resolve(root,a.path,{create:previous===null});
+  if(previous&&services.checkpoints)await services.checkpoints.capture([{path:a.path,data:previous.buf,mode:previous.mode}],'before edit');
+  assertGuard(guard);
+  if(previous===null){
+    await fs.writeFile(file,content,{flag:'wx',encoding:'utf8'});
+  }else{
+    const tmp=path.join(path.dirname(file),'.awb-'+crypto.randomBytes(12).toString('hex'));
+    try{
+      await fs.writeFile(tmp,content,{flag:'wx',encoding:'utf8',mode:previous.mode});
+      const current=await readText(await resolve(root,a.path),MAX_SCAN_FILE);
+      if(current.sha256!==previous.sha256)throw Error('File changed during write');
+      assertGuard(guard);await fs.rename(tmp,file);
+    }finally{await fs.unlink(tmp).catch(()=>{});}
+  }
+  const hash=sha256(content);
+  if(journal)journal.file(a.path,previous,hash);
+  return {path:a.path,sha256:hash};
+}
+async function previewEdit(root,request){
+  const {action,arguments:a}=validate(request);
+  if(!['write_file','edit_lines'].includes(action))return null;
+  let previous=null;
+  if(a.expected_sha256!==null){
+    previous=await readText(await resolve(root,a.path),action==='edit_lines'?MAX_SCAN_FILE:MAX_FILE);
+    if(previous.sha256!==a.expected_sha256)throw Error('File changed; read it again');
+  }
+  const before=previous?.buf.toString('utf8')||'';
+  const after=action==='edit_lines'?editRange(before,a.start_line,a.end_line,a.replacement):a.content;
+  if(Buffer.byteLength(after)>MAX_SCAN_FILE)throw Error('Edited file too large');
+  return {path:a.path,before,after,previous};
+}
 async function perform(root, request, terminal, guard=()=>true,services={},journal=null) {
   const {action, arguments:a} = validate(request);
   if(!guard())throw Error('Session changed');
@@ -231,6 +281,32 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
     return {entries:allowed.slice(0,200).map(x=>({name:x.name,type:x.isDirectory()?'directory':'file'})),truncated:allowed.length>200};
   }
   if (action === 'read_file') return readFile(await resolve(root,a.path));
+  if(action==='edit_lines'){
+    const p=await previewEdit(root,request);
+    return replaceText(root,a,p.after,p.previous,guard,services,journal);
+  }
+  if(action==='system_status')return systemStatus();
+  if(action==='checkpoint_list'){
+    if(!services.checkpoints)throw Error('Checkpoint storage unavailable');
+    return {checkpoints:await services.checkpoints.list()};
+  }
+  if(action==='checkpoint_create'){
+    if(!services.checkpoints)throw Error('Checkpoint storage unavailable');
+    const entries=[];
+    for(const p of a.paths){assertGuard(guard);const r=await readText(await resolve(root,p),MAX_SCAN_FILE);entries.push({path:p,data:r.buf,mode:r.mode});}
+    assertGuard(guard);return services.checkpoints.capture(entries,'explicit checkpoint');
+  }
+  if(action==='checkpoint_restore'){
+    if(!services.checkpoints)throw Error('Checkpoint storage unavailable');
+    const saved=await services.checkpoints.load(a.checkpoint_id,a.path);
+    // Validate snapshot content again; snapshot bytes never returned to the browser.
+    const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(saved.data);
+    if(content.includes('\0'))throw Error('Invalid snapshot');
+    let previous=null;
+    try{previous=await readText(await resolve(root,a.path),MAX_SCAN_FILE);}catch(e){if(e.code!=='ENOENT')throw e;}
+    if((previous?.sha256??null)!==a.expected_sha256)throw Error('File changed; read current file before restoring');
+    return replaceText(root,a,content,previous,guard,services,journal);
+  }
   if(action==='read_lines'){
     const r=await readText(await resolve(root,a.path),MAX_SCAN_FILE),lines=r.content.split(/\r?\n/);
     let selected=[],bytes=0;for(let i=a.start_line-1;i<Math.min(lines.length,a.end_line);i++){
@@ -262,6 +338,7 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
   if(['rename_file','move_file','delete_file'].includes(action)){
     const source=await resolve(root,a.path),r=await readText(source,MAX_FILE);
     if(r.sha256!==a.expected_sha256)throw Error('File changed; read it again');
+    if(services.checkpoints)await services.checkpoints.capture([{path:a.path,data:r.buf,mode:r.mode}],'before '+action);
     if(action==='delete_file'){
       assertGuard(guard);
       if(!services.trash)throw Error('Trash unavailable; deletion refused');
@@ -293,24 +370,9 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
     if(action==='git_stage')for(const p of a.paths){const file=await resolve(root,p);await readText(file);checked.push(p);}
     assertGuard(guard);return runGit(root,action,a,guard);
   }
-  if (action === 'write_file') {
-    const file = await resolve(root,a.path,{create:a.expected_sha256===null});
-    if (a.expected_sha256 === null) {assertGuard(guard);await fs.writeFile(file,a.content,{flag:'wx',encoding:'utf8'});if(journal)journal.file(a.path,null,sha256(a.content));}
-    else {
-      const previous = await readText(file);
-      if (previous.sha256 !== a.expected_sha256) throw Error('File changed; read it again before writing');
-      const tmp = path.join(path.dirname(file), '.awb-' + crypto.randomBytes(12).toString('hex'));
-      try {
-        const mode=(await fs.stat(file)).mode & 0o777;
-        await fs.writeFile(tmp,a.content,{flag:'wx',encoding:'utf8',mode});
-        const again=await readFile(await resolve(root,a.path));
-        if (again.sha256 !== a.expected_sha256) throw Error('File changed during write');
-        assertGuard(guard);
-        await fs.rename(tmp,file);
-        if(journal)journal.file(a.path,previous,sha256(a.content));
-      } finally { await fs.unlink(tmp).catch(()=>{}); }
-    }
-    return {path:a.path,sha256:sha256(a.content)};
+  if(action==='write_file'){
+    const p=await previewEdit(root,request);
+    return replaceText(root,a,p.after,p.previous,guard,services,journal);
   }
   const cwd = await resolve(root,a.cwd??'.',{allowRoot:true});
   if (!(await fs.stat(cwd)).isDirectory()) throw Error('cwd must be a directory');
@@ -327,4 +389,4 @@ function authorized(header,token) {
   const a=Buffer.from(header||''); const b=Buffer.from('Bearer '+token);
   return a.length===b.length && crypto.timingSafeEqual(a,b);
 }
-module.exports={PORT,MAX_BODY,MAX_FILE,sha256,validate,perform,authorized,resolve,isReadOnly};
+module.exports={PORT,MAX_BODY,MAX_FILE,sha256,validate,perform,authorized,resolve,isReadOnly,previewEdit};

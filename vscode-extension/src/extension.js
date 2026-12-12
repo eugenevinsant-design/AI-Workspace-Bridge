@@ -1,7 +1,8 @@
 'use strict';
 const vscode=require('vscode');
 const {startServer}=require('./server');
-const {isReadOnly}=require('./core');
+const {isReadOnly,previewEdit}=require('./core');
+const {openStore}=require('./store');
 const {openEdge}=require('./browser');
 const {validConversation,conversationFromUrl,conversationUrl}=require('./conversation');
 let session=null, starting=false, channel,activeRoot=null;
@@ -84,14 +85,26 @@ function activate(context){
       try{
         const root=await selectFolder();if(!root||!trustedFolder(root))return;
         activeRoot=root;
-        session=await startServer({root,port:0,onConversation:async id=>{if(context.workspaceState.get(lastKey(root))!==id){await context.workspaceState.update(lastKey(root),id);refresh();}},canAccess:()=>trustedFolder(root)&&activeRoot===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
+        const store=await openStore(context.globalStorageUri.fsPath,root);
+        session=await startServer({root,port:0,checkpoints:store.checkpoints,history:store.history,onConversation:async id=>{if(context.workspaceState.get(lastKey(root))!==id){await context.workspaceState.update(lastKey(root),id);refresh();}},canAccess:()=>trustedFolder(root)&&activeRoot===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
           if(!trustedFolder(root)||activeRoot!==root)return false;
+          const ops=call.action==='batch'?call.arguments.operations:[call];
+          const affected=ops.flatMap(op=>[op.arguments.path,op.arguments.destination].filter(x=>typeof x==='string'));
+          if(!isReadOnly(call)&&vscode.workspace.textDocuments.some(d=>d.isDirty&&d.uri.scheme==='file'&&affected.some(p=>vscode.Uri.joinPath(vscode.Uri.file(root),p).fsPath===d.uri.fsPath))){
+            vscode.window.showWarningMessage('Save or discard unsaved changes in affected files before approving Bridge changes.');return false;
+          }
+          if(['write_file','edit_lines'].includes(call.action)){
+            const p=await previewEdit(root,call);
+            const left=await vscode.workspace.openTextDocument({content:p.before});
+            const right=await vscode.workspace.openTextDocument({content:p.after});
+            await vscode.commands.executeCommand('vscode.diff',left.uri,right.uri,'AI Bridge: '+p.path+' (предпросмотр)',{preview:true});
+          }
           const detail=JSON.stringify(call.arguments,null,2);
           const returnNotice='\nРезультат операции может быть отправлен в связанный ChatGPT автоматически, если разрешено в панели браузера. Не подтверждайте раскрытие конфиденциальных данных.';
           const danger=(call.action.startsWith('run_')||call.action==='start_process'||call.action.startsWith('git_'))?'\nCommands execute with your account permissions and are NOT sandboxed.':call.action==='write_file'?'\nReview the complete proposed content in the browser before approving.':'';
           const readOnly=isReadOnly(call);
           let display=detail;
-          if((call.action==='batch'||call.action==='write_file')&&!readOnly){
+          if(call.action==='batch'&&!readOnly){
             // Exact proposed contents are reviewable in a local untitled editor.
             // No file is written until the explicit batch approval.
             const doc=await vscode.workspace.openTextDocument({language:'json',content:detail});
@@ -119,6 +132,8 @@ function activate(context){
     'awb.resumeLast':resumeLast,
     'awb.resumeByLink':resumeByLink,
     'awb.checkUpdates':()=>checkUpdates(true),
+    'awb.history':async()=>{if(!activeRoot){vscode.window.showInformationMessage('Выберите проект');return;}const store=await openStore(context.globalStorageUri.fsPath,activeRoot);const doc=await vscode.workspace.openTextDocument({language:'json',content:JSON.stringify(await store.history.list(),null,2)});await vscode.window.showTextDocument(doc,{preview:true});},
+    'awb.diagnostics':()=>vscode.window.showInformationMessage('AI Workspace Bridge '+context.extension.packageJSON.version+' · '+(session?'localhost:'+session.port+' · '+(session.readAccess?'read granted':'read requires approval'):'disconnected')+' · '+(activeRoot||'no project')),
     'awb.switchProject':async()=>{if(session){const choice=await vscode.window.showWarningMessage('Сменить проект? Текущее подключение будет закрыто, управляемые процессы получат запрос остановки.',{modal:true},'Сменить проект');if(choice!=='Сменить проект')return;session.stop();session=null;activeRoot=null;refresh();}await commands['awb.start']();}
   };
   const changed=new vscode.EventEmitter();
@@ -134,6 +149,8 @@ function activate(context){
     {label:'Настроить браузер',cmd:'awb.configureBrowser',icon:'settings-gear'},
     {label:session?.readAccess?'Чтение разрешено · Отозвать':'Чтение требует подтверждения',cmd:session?.readAccess?'awb.revokeRead':'awb.showLog',icon:session?.readAccess?'unlock':'lock'},
     {label:'Остановить подключение',cmd:'awb.stop',icon:'debug-stop'},
+    {label:'История операций на диске',cmd:'awb.history',icon:'history'},
+    {label:'Диагностика подключения',cmd:'awb.diagnostics',icon:'pulse'},
     {label:'Журнал операций',cmd:'awb.showLog',icon:'output'}
   ],getTreeItem:item=>{const t=new vscode.TreeItem(item.label);t.iconPath=new vscode.ThemeIcon(item.icon);t.command={command:item.cmd,title:item.label};return t;}};
   context.subscriptions.push(changed,vscode.window.registerTreeDataProvider('awb.controls',provider));

@@ -5,15 +5,15 @@ const {validConversation}=require('./conversation');
 const {createLedger}=require('./ledger');
 const {createJobs}=require('./jobs');
 const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
-function startServer({root,approve,terminal,trash,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
+function startServer({root,approve,terminal,trash,checkpoints,history,audit=()=>{},canAccess=()=>true,onConversation=()=>{},port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
   let busy=false, active=true, ticket=null, expires=0, targetExtension=null, ticketAutoExchange=false;
   let readGrant=false, grantEpoch=0, sessionConversation=null;
   let ledger=createLedger(),jobs=createJobs();
   function revokeReadAccess(){readGrant=false;grantEpoch++;ledger.withhold();audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
-    let record=null;
-    const send=(code,obj)=>{if(record)record.finish(code,obj); if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
+    let record=null,historyId=null,finalState='interrupted';
+    const send=(code,obj)=>{finalState=code===200?'completed':'rejected_or_failed';if(record)record.finish(code,obj); if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
     let owns=false;
     try {
       if(!active) return send(404,{status:'error',error:'Not found'});
@@ -71,6 +71,7 @@ function startServer({root,approve,terminal,trash,audit=()=>{},canAccess=()=>tru
       if(busy)return send(409,{status:'error',error:'Another request is pending'});
       if(requestId){record=ledger.begin(requestId,conv,call);if(!record)return send(429,{status:'error',error:'Session request limit reached'});}
       busy=true;owns=true;
+      if(history)historyId=await history.begin({id:requestId,conversation:conv,action:call.action});
       audit(call.action+': requested');
       const readOnly=isReadOnly(call);
       const epoch=grantEpoch;
@@ -87,12 +88,12 @@ function startServer({root,approve,terminal,trash,audit=()=>{},canAccess=()=>tru
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch))return send(403,{status:'error',error:'Session changed before operation'});
       if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
       if(autoApproved)audit(call.action+': approved by session read permission');
-      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch),{jobs,trash});
+      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch),{jobs,trash,checkpoints});
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': result withheld after session change');return send(403,{status:'error',error:'Session changed; result withheld'});}
       audit(call.action+': completed');
       send(200,{status:'success',name:call.action,output});
     } catch(e){audit('Request failed');send(400,{status:'error',error:String(e.message||e)});}
-    finally{if(owns)busy=false;}
+    finally{if(historyId)try{await history.finish(historyId,finalState);}catch{audit('History write failed');}if(owns)busy=false;}
   });
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
