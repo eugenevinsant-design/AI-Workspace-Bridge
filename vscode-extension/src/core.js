@@ -39,7 +39,7 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts','process_input','install_dependencies']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts','process_input','install_dependencies','directory_manifest','move_directory','delete_directory']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
@@ -71,6 +71,15 @@ function validate(req) {
     if(Object.keys(a).join(',')!=='path')throw Error('create_directory requires path only');
   }
   if (['read_file','write_file','read_lines','rename_file','move_file','delete_file'].includes(req.action)) parts(a.path);
+  if(['directory_manifest','move_directory','delete_directory'].includes(req.action)){
+    parts(a.path);if(parts(a.path).includes('.gitignore'))throw Error('Not a directory path');
+    if(req.action!=='directory_manifest'&&!/^[a-f0-9]{64}$/.test(a.expected_sha256||''))throw Error('Directory manifest SHA-256 required');
+    if(req.action==='move_directory'){
+      parts(a.destination);if(parts(a.destination).includes('.gitignore'))throw Error('Invalid directory destination');
+      const from=pathKey(a.path),to=pathKey(a.destination);
+      if(from===to||to.startsWith(from+'/')||from.startsWith(to+'/'))throw Error('Overlapping directory paths');
+    }
+  }
   if(req.action==='edit_lines'){
     parts(a.path);
     if(!Number.isInteger(a.start_line)||a.start_line<1||!Number.isInteger(a.end_line)||a.end_line<a.start_line||a.end_line-a.start_line>999)throw Error('Line range must contain 1–1000 lines');
@@ -134,7 +143,7 @@ async function readText(file,limit=MAX_FILE) {
 }
 async function readFile(file){const {content,sha256}=await readText(file);return {content,sha256};}
 function isReadOnly(call){
-  return call.action==='list_files'||call.action==='list_tree'||call.action==='read_file'||call.action==='read_lines'||call.action==='search_code'||call.action==='process_status'||call.action==='process_logs'||(call.action==='batch'&&call.arguments.operations.every(isReadOnly));
+  return call.action==='list_files'||call.action==='list_tree'||call.action==='read_file'||call.action==='read_lines'||call.action==='search_code'||call.action==='process_status'||call.action==='process_logs'||call.action==='directory_manifest'||(call.action==='batch'&&call.arguments.operations.every(isReadOnly));
 }
 const pathKey=p=>process.platform==='win32'?p.toLowerCase():p;
 const parentOf=p=>p.includes('/')?p.slice(0,p.lastIndexOf('/')):'.';
@@ -243,6 +252,28 @@ async function performBatch(root,operations,terminal,guard,services){
   if(stopped&&journal.size){rollback=await journal.rollback();for(const e of entries){if(e.status==='success'&&!isReadOnly(operations[e.index]))e.status=rollback.ok?'rolled_back':'rollback_uncertain';}}
   return {entries,completed:entries.filter(e=>e.status==='success').length,total:operations.length,partial:entries.some(e=>e.status!=='success'),atomic:false,rollback};
 }
+async function directoryManifest(root,relative,guard){
+  const entries=[],snapshots=[];let total=0;
+  async function visit(rel,depth){
+    assertGuard(guard);if(depth>8||entries.length>=100)throw Error('Directory operation limit exceeded');
+    const dir=await resolve(root,rel);if(!(await fs.lstat(dir)).isDirectory())throw Error('Not a directory');
+    entries.push({path:rel,type:'directory'});
+    const names=(await fs.readdir(dir)).sort();
+    for(const n of names){
+      assertGuard(guard);if(entries.length>=100)throw Error('Directory operation limit exceeded');
+      const child=rel+'/'+n;parts(child);
+      const full=await resolve(root,child),st=await fs.lstat(full);
+      if(st.isDirectory()){await visit(child,depth+1);continue;}
+      if(!st.isFile()||snapshots.length>=24)throw Error('Directory contains unsupported entries or exceeds 24 files');
+      const r=await readText(full,MAX_SCAN_FILE);total+=r.buf.length;
+      if(total>8*1024*1024)throw Error('Directory exceeds 8 MiB');
+      entries.push({path:child,type:'file',sha256:r.sha256,size:r.buf.length});
+      snapshots.push({path:child,data:r.buf,mode:r.mode});
+    }
+  }
+  await visit(relative,0);
+  return {entries,sha256:sha256(JSON.stringify(entries)),snapshots,total_bytes:total};
+}
 async function replaceText(root,a,content,previous,guard,services,journal){
   const file=await resolve(root,a.path,{create:previous===null});
   if(previous&&services.checkpoints)await services.checkpoints.capture([{path:a.path,data:previous.buf,mode:previous.mode}],'before edit');
@@ -288,6 +319,30 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
     return {entries:allowed.slice(0,200).map(x=>({name:x.name,type:x.isDirectory()?'directory':'file'})),truncated:allowed.length>200};
   }
   if (action === 'read_file') return readFile(await resolve(root,a.path));
+  if(['directory_manifest','move_directory','delete_directory'].includes(action)){
+    const m=await directoryManifest(root,a.path,guard);
+    if(action==='directory_manifest')return {entries:m.entries,sha256:m.sha256,total_bytes:m.total_bytes};
+    if(m.sha256!==a.expected_sha256)throw Error('Directory changed; inspect it again');
+    if(!services.checkpoints)throw Error('Persistent backup required for directory changes');
+    const source=await resolve(root,a.path);
+    let destination;
+    if(action==='move_directory'){
+      if(!services.moveDirectory)throw Error('Directory move integration unavailable');
+      destination=await resolve(root,a.destination,{create:true});
+      try{await fs.lstat(destination);throw Error('Destination already exists');}catch(e){if(e.code!=='ENOENT')throw e;}
+    }else if(!services.trashDirectory)throw Error('Directory trash integration unavailable');
+    let checkpoint=null;
+    if(m.snapshots.length)checkpoint=await services.checkpoints.capture(m.snapshots,'before '+action);
+    const current=await directoryManifest(root,a.path,guard);
+    if(current.sha256!==m.sha256)throw Error('Directory changed before operation');
+    assertGuard(guard);
+    if(action==='move_directory'){
+      await services.moveDirectory(source,destination);
+      return {path:a.path,destination:a.destination,moved:true,checkpoint:checkpoint?.id??null};
+    }
+    await services.trashDirectory(source);
+    return {path:a.path,trashed:true,checkpoint:checkpoint?.id??null};
+  }
   if(action==='edit_lines'){
     const p=await previewEdit(root,request);
     return replaceText(root,a,p.after,p.previous,guard,services,journal);
