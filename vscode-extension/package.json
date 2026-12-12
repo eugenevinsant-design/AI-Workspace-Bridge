@@ -2,7 +2,7 @@
   "name": "ai-workspace-bridge",
   "displayName": "AI Workspace Bridge",
   "description": "User-approved local workspace bridge for AI chat",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "eugenevinsant-design",
   "engines": {
     "vscode": "^1.90.0"
@@ -74,6 +74,22 @@
       {
         "command": "awb.switchProject",
         "title": "AI Workspace Bridge: Switch Workspace Folder"
+      },
+      {
+        "command": "awb.history",
+        "title": "AI Workspace Bridge: Show Persistent Operation History"
+      },
+      {
+        "command": "awb.diagnostics",
+        "title": "AI Workspace Bridge: Connection Diagnostics"
+      },
+      {
+        "command": "awb.processLogs",
+        "title": "AI Workspace Bridge: Show Live Process Logs"
+      },
+      {
+        "command": "awb.toggleRecovery",
+        "title": "AI Workspace Bridge: Toggle Encrypted Result Storage"
       }
     ],
     "viewsContainers": {

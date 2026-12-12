@@ -42,6 +42,21 @@ function activate(context){
       if(answer==='Открыть релиз')await vscode.env.openExternal(vscode.Uri.parse(latest.url));
     }catch(e){if(interactive)vscode.window.showWarningMessage('Не удалось проверить обновления: '+String(e.message||e));}
   }
+  async function getResultKey(){
+    if(!context.globalState.get('awb.encryptedResults',false))return null;
+    let key=await context.secrets.get('awb.resultEncryptionKey');
+    if(!key){key=require('node:crypto').randomBytes(32).toString('hex');await context.secrets.store('awb.resultEncryptionKey',key);}
+    if(!/^[a-f0-9]{64}$/.test(key))throw Error('Invalid stored recovery key');
+    return Buffer.from(key,'hex');
+  }
+  async function toggleRecovery(){
+    if(session){vscode.window.showInformationMessage('Остановите подключение перед изменением хранения результатов.');return;}
+    const enabled=context.globalState.get('awb.encryptedResults',false);
+    const label=enabled?'Выключить':'Включить';
+    const answer=await vscode.window.showWarningMessage('Зашифрованное хранение результатов: '+label,{modal:true,detail:enabled?'Новые результаты сохраняться не будут. Старые зашифрованные файлы и ключ остаются на диске.':'Завершённые результаты, включая исходный код и вывод команд, будут сохраняться локально в AES-256-GCM. Ключ хранится в VS Code SecretStorage. Не используйте для конфиденциальных проектов. Для восстановления требуется новое подтверждение. До 100 результатов на проект.'},label);
+    if(answer!==label)return;
+    await context.globalState.update('awb.encryptedResults',!enabled);refresh();
+  }
   let opening=false;
   async function openChat(autoExchange=false,conversation=null){
     if(opening)return;
@@ -87,7 +102,7 @@ function activate(context){
       try{
         const root=await selectFolder();if(!root||!trustedFolder(root))return;
         activeRoot=root;
-        const store=await openStore(context.globalStorageUri.fsPath,root);
+        const store=await openStore(context.globalStorageUri.fsPath,root,{resultKey:await getResultKey()});
         session=await startServer({root,port:0,checkpoints:store.checkpoints,history:store.history,onJobLog:(id,text)=>jobChannel.append('['+id.slice(0,8)+'] '+text),onConversation:async id=>{if(context.workspaceState.get(lastKey(root))!==id){await context.workspaceState.update(lastKey(root),id);refresh();}},canAccess:()=>trustedFolder(root)&&activeRoot===root,audit:s=>{channel.appendLine(new Date().toISOString()+' '+s);if(s.startsWith('Read access granted')||s.startsWith('Session read access revoked'))refresh();},approve:async call=>{
           if(!trustedFolder(root)||activeRoot!==root)return false;
           const ops=call.action==='batch'?call.arguments.operations:[call];
@@ -135,6 +150,7 @@ function activate(context){
     'awb.resumeByLink':resumeByLink,
     'awb.checkUpdates':()=>checkUpdates(true),
     'awb.processLogs':()=>jobChannel.show(),
+    'awb.toggleRecovery':toggleRecovery,
     'awb.history':async()=>{if(!activeRoot){vscode.window.showInformationMessage('Выберите проект');return;}const store=await openStore(context.globalStorageUri.fsPath,activeRoot);const doc=await vscode.workspace.openTextDocument({language:'json',content:JSON.stringify(await store.history.list(),null,2)});await vscode.window.showTextDocument(doc,{preview:true});},
     'awb.diagnostics':()=>vscode.window.showInformationMessage('AI Workspace Bridge '+context.extension.packageJSON.version+' · '+(session?'localhost:'+session.port+' · '+(session.readAccess?'read granted':'read requires approval'):'disconnected')+' · '+(activeRoot||'no project')),
     'awb.switchProject':async()=>{if(session){const choice=await vscode.window.showWarningMessage('Сменить проект? Текущее подключение будет закрыто, управляемые процессы получат запрос остановки.',{modal:true},'Сменить проект');if(choice!=='Сменить проект')return;session.stop();session=null;activeRoot=null;refresh();}await commands['awb.start']();}
@@ -153,6 +169,7 @@ function activate(context){
     {label:session?.readAccess?'Чтение разрешено · Отозвать':'Чтение требует подтверждения',cmd:session?.readAccess?'awb.revokeRead':'awb.showLog',icon:session?.readAccess?'unlock':'lock'},
     {label:'Остановить подключение',cmd:'awb.stop',icon:'debug-stop'},
     {label:'История операций на диске',cmd:'awb.history',icon:'history'},
+    {label:'Сохранение результатов: '+(context.globalState.get('awb.encryptedResults',false)?'включено':'выключено'),cmd:'awb.toggleRecovery',icon:'shield'},
     {label:'Диагностика подключения',cmd:'awb.diagnostics',icon:'pulse'},
     {label:'Поток логов процессов',cmd:'awb.processLogs',icon:'terminal'},
     {label:'Журнал операций',cmd:'awb.showLog',icon:'output'}

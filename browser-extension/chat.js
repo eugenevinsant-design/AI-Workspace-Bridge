@@ -2,7 +2,12 @@
 (async()=>{
   if(window.top!==window)return;
   const msg=m=>chrome.runtime.sendMessage(m);
-  const hello=await msg({type:'hello'}).catch(()=>null);
+  let hello=null;
+  for(let i=0;i<5;i++){
+    hello=await msg({type:'hello'}).catch(()=>null);
+    if(hello?.ok||/Open a new ChatGPT session|another chat|Session expired/i.test(hello?.error||''))break;
+    await new Promise(r=>setTimeout(r,1500*(i+1)));
+  }
   if(!hello?.ok)return;
   // This panel is injected only in the dedicated paired tab.
   const host=document.createElement('div');host.style.cssText='position:fixed;right:16px;bottom:110px;z-index:2147483646;width:320px;max-width:90vw;pointer-events:auto';

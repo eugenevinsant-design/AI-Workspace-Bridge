@@ -12,7 +12,7 @@ function startServer({root,approve,terminal,trash,trashDirectory,moveDirectory,c
   let ledger=createLedger(),jobs=createJobs({onLog:onJobLog});
   function revokeReadAccess(){readGrant=false;grantEpoch++;ledger.withhold();audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
-    let record=null,historyId=null,finalState='interrupted';
+    let record=null,historyId=null,finalState='interrupted',recoverable=false;
     const send=(code,obj)=>{finalState=code===200?'completed':'rejected_or_failed';if(record)record.finish(code,obj); if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
     let owns=false;
     try {
@@ -88,12 +88,23 @@ function startServer({root,approve,terminal,trash,trashDirectory,moveDirectory,c
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch))return send(403,{status:'error',error:'Session changed before operation'});
       if(readOnly&&decision==='read-session'){readGrant=true;audit('Read access granted for this session');}
       if(autoApproved)audit(call.action+': approved by session read permission');
-      const output=await perform(root,call,terminal,()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch),{jobs,trash,trashDirectory,moveDirectory,checkpoints});
+      const guard=()=>active&&canAccess()&&!res.destroyed&&authorized(req.headers.authorization,token)&&(!readOnly||epoch===grantEpoch);
+      const output=await perform(root,call,terminal,guard,{jobs,trash,trashDirectory,moveDirectory,checkpoints,history:history&&{
+        list:async()=>{if(!conv)throw Error('A bound conversation is required');return (await history.list()).filter(x=>x.conversation===conv).slice(0,100);},
+        recover:async id=>history.recover(id,conv)
+      }});
       if(!active||!canAccess()||res.destroyed||!authorized(req.headers.authorization,token)||(readOnly&&epoch!==grantEpoch)){audit(call.action+': result withheld after session change');return send(403,{status:'error',error:'Session changed; result withheld'});}
       audit(call.action+': completed');
-      send(200,{status:'success',name:call.action,output});
+      const response={status:'success',name:call.action,output};
+      // Persist only explicitly enabled, completed results; never save tokens or
+      // automatically execute an interrupted request after a restart.
+      if(historyId&&history.saveResult&&conv&&!['recover_result','history_list'].includes(call.action)){
+        try{recoverable=await history.saveResult(historyId,conv,{id:requestId,...response});}catch{audit('Encrypted result could not be saved');}
+      }
+      if(!guard())return send(403,{status:'error',error:'Session changed; result withheld'});
+      send(200,response);
     } catch(e){audit('Request failed');send(400,{status:'error',error:String(e.message||e)});}
-    finally{if(historyId)try{await history.finish(historyId,finalState);}catch{audit('History write failed');}if(owns)busy=false;}
+    finally{if(historyId)try{await history.finish(historyId,finalState,finalState==='completed'&&recoverable);}catch{audit('History write failed');}if(owns)busy=false;}
   });
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{

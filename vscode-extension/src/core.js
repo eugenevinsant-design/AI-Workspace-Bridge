@@ -39,7 +39,7 @@ async function resolve(root, p, {allowRoot=false, create=false} = {}) {
 }
 function text(s, max, label) { if (typeof s !== 'string' || s.length > max || s.includes('\0')) throw Error('Invalid '+label); return s; }
 const EXECUTABLES = new Set(['python','python3','py','git','node']);
-const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts','process_input','install_dependencies','directory_manifest','move_directory','delete_directory']);
+const ACTIONS = new Set(['list_files','read_file','write_file','run_process','run_terminal','batch','create_directory','list_tree','read_lines','search_code','rename_file','move_file','delete_file','start_process','process_status','process_logs','stop_process','git_status','git_diff','git_log','git_stage','git_commit','git_branch','edit_lines','checkpoint_create','checkpoint_list','checkpoint_restore','system_status','git_switch','git_pull','git_push','git_merge','git_conflicts','process_input','install_dependencies','directory_manifest','move_directory','delete_directory','history_list','recover_result']);
 function validate(req) {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !ACTIONS.has(req.action)) throw Error('Unknown action');
   const a = req.arguments;
@@ -86,6 +86,7 @@ function validate(req) {
     text(a.replacement,MAX_FILE,'replacement');
     if(Buffer.byteLength(a.replacement)>MAX_FILE||!/^[a-f0-9]{64}$/.test(a.expected_sha256||''))throw Error('Replacement too large or missing SHA-256');
   }
+  if(req.action==='recover_result'&&(typeof a.event_id!=='string'||!/^[a-f0-9-]{36}$/.test(a.event_id)))throw Error('Invalid history event ID');
   if(req.action==='checkpoint_create'){
     if(!Array.isArray(a.paths)||a.paths.length<1||a.paths.length>24||new Set(a.paths).size!==a.paths.length)throw Error('Specify 1–24 unique file paths');
     a.paths.forEach(p=>parts(p));
@@ -348,6 +349,8 @@ async function perform(root, request, terminal, guard=()=>true,services={},journ
     return replaceText(root,a,p.after,p.previous,guard,services,journal);
   }
   if(action==='system_status')return systemStatus();
+  if(action==='history_list'){if(!services.history)throw Error('History unavailable');return {entries:await services.history.list()};}
+  if(action==='recover_result'){if(!services.history)throw Error('Recovery unavailable');return {recovered:await services.history.recover(a.event_id),note:'Saved result, not a new execution'};}
   if(action==='checkpoint_list'){
     if(!services.checkpoints)throw Error('Checkpoint storage unavailable');
     return {checkpoints:await services.checkpoints.list()};
