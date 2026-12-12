@@ -1,1 +1,39 @@
-{"manifest_version":3,"name":"AI Workspace Bridge","version":"0.1.0","description":"Manually send approved AI tool requests to local VS Code","action":{"default_title":"Open AI Workspace Bridge"},"background":{"service_worker":"background.js"},"host_permissions":["http://127.0.0.1/*"]}
+{
+  "manifest_version": 3,
+  "name": "AI Workspace Bridge",
+  "version": "0.2.0",
+  "description": "Connect a dedicated ChatGPT tab to locally approved VS Code tools",
+  "action": {
+    "default_title": "Open AI Workspace Bridge"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*"
+  ],
+  "permissions": [
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "pair.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "chat.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

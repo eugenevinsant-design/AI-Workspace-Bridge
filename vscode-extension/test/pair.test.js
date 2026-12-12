@@ -1,0 +1,24 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
+const {startServer}=require('../src/server');
+test('pairing ticket is single use, replaces old tickets, requires extension origin and does not expose token on GET',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'awb-pair-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  const s=await startServer({root,port:0,approve:async()=>false});t.after(()=>s.stop());
+  const base='http://127.0.0.1:'+s.port, origin='chrome-extension://'+'a'.repeat(32);
+  const pair=(ticket,o=origin)=>fetch(base+'/pair',{method:'POST',headers:{Origin:o,'Content-Type':'application/json'},body:JSON.stringify({ticket})});
+  const oldToken=s.token,first=s.issueTicket(),firstToken=s.token,second=s.issueTicket();
+  assert.notEqual(oldToken,firstToken);assert.notEqual(firstToken,s.token);
+  const old=await fetch(base+'/status',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Authorization:'Bearer '+firstToken},body:'{}'});assert.equal(old.status,401);
+  const page=await fetch(base+'/connect');assert.equal(page.status,200);assert.ok(!(await page.text()).includes(s.token));
+  assert.equal((await pair(first)).status,401);
+  assert.equal((await pair(second,'https://chatgpt.com')).status,403);
+  const accepted=await pair(second);assert.equal(accepted.status,200);assert.equal((await accepted.json()).token,s.token);
+  assert.equal((await pair(second)).status,401);
+  const status=await fetch(base+'/status',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Authorization:'Bearer '+s.token},body:'{}'});
+  assert.equal(status.status,200);
+});

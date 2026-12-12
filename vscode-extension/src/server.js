@@ -3,17 +3,32 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const {PORT,MAX_BODY,validate,authorized,perform} = require('./core');
 function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
-  const token=crypto.randomBytes(32).toString('hex');
-  let busy=false, active=true;
+  let token=crypto.randomBytes(32).toString('hex');
+  let busy=false, active=true, ticket=null, expires=0;
   const server=http.createServer(async(req,res)=>{
     const send=(code,obj)=>{ if(!res.destroyed&&!res.writableEnded){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(obj));} };
     let owns=false;
     try {
-      if(!active || req.method!=='POST' || req.url!=='/call') return send(404,{status:'error',error:'Not found'});
+      if(!active) return send(404,{status:'error',error:'Not found'});
+      if(req.headers.host!==`127.0.0.1:${server.address().port}`)return send(403,{status:'error',error:'Host rejected'});
+      if(req.method==='GET' && req.url==='/connect'){
+        res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"});
+        return res.end('<!doctype html><meta charset="utf-8"><title>AI Workspace Bridge</title><h1>AI Workspace Bridge</h1><p>Connecting to ChatGPT. If this page stays open, install or reload the companion browser extension and click Open ChatGPT in VS Code again.</p>');
+      }
+      if(req.method!=='POST' || !['/call','/pair','/status'].includes(req.url))return send(404,{status:'error',error:'Not found'});
       const origin=req.headers.origin;
       if(req.headers.host!==`127.0.0.1:${server.address().port}` || (origin && !/^chrome-extension:\/\/[a-p]{32}$/.test(origin))) return send(403,{status:'error',error:'Origin rejected'});
-      if(!authorized(req.headers.authorization,token)) return send(401,{status:'error',error:'Invalid session token'});
+      if(req.url!=='/pair' && !authorized(req.headers.authorization,token)) return send(401,{status:'error',error:'Invalid session token'});
       if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) return send(415,{status:'error',error:'JSON required'});
+      if(req.url==='/status')return send(200,{status:'success'});
+      if(req.url==='/pair'){
+        if(!origin || !/^chrome-extension:\/\/[a-p]{32}$/.test(origin))return send(403,{status:'error',error:'Extension origin required'});
+        let body='',n=0;for await(const chunk of req){n+=chunk.length;if(n>1024)return send(413,{status:'error',error:'Pair request too large'});body+=chunk.toString('utf8');}
+        const offered=JSON.parse(body).ticket;
+        if(!ticket||Date.now()>expires||typeof offered!=='string'||offered.length!==64||!authorized('Bearer '+offered,ticket))return send(401,{status:'error',error:'Expired or invalid pairing ticket'});
+        ticket=null;expires=0;audit('Browser paired');
+        return send(200,{status:'success',token});
+      }
       if(busy) return send(409,{status:'error',error:'Another request is pending'});
       busy=true;owns=true;
       const chunks=[];let size=0;
@@ -21,7 +36,7 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
       const call=validate(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       audit(`${call.action}: requested`);
       const accepted=await approve(call);
-      if(!active||!accepted||res.destroyed){audit(`${call.action}: cancelled`);return send(403,{status:'error',error:'Not approved or session stopped'});}
+      if(!active||!accepted||res.destroyed||!authorized(req.headers.authorization,token)){audit(`${call.action}: cancelled`);return send(403,{status:'error',error:'Not approved or session stopped'});}
       const output=await perform(root,call,terminal);
       audit(`${call.action}: completed`);
       send(200,{status:'success',name:call.action,output});
@@ -31,7 +46,7 @@ function startServer({root,approve,terminal,audit=()=>{},port=PORT}) {
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({token,port:server.address().port,stop(){active=false;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},port:server.address().port,issueTicket(){if(!active)throw Error('Bridge stopped');token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;return ticket;},stop(){active=false;ticket=null;expires=0;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};
