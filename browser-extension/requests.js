@@ -1,0 +1,40 @@
+'use strict';
+(function(root){
+function parse(raw){
+  if(typeof raw!=='string'||raw.length>120000)return null;
+  let s=raw.trim();
+  const fenced=s.match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+  if(fenced)s=fenced[1].trim();
+  try{
+    const c=JSON.parse(s);
+    if(!c||Object.keys(c).sort().join(',')!=='action,arguments,awb,id'||c.awb!=='call'||typeof c.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(c.id)||!['list_files','read_file','write_file','run_process','run_terminal'].includes(c.action)||!c.arguments||typeof c.arguments!=='object'||Array.isArray(c.arguments))return null;
+    return c;
+  }catch{return null;}
+}
+function extract(doc){
+  const root=doc.querySelector('main')||doc;
+  const selector='[data-message-author-role="assistant"],[data-message-author-role="user"],[data-turn="assistant"],[data-turn="user"],[data-testid="assistant-message"],[data-testid="user-message"]';
+  const all=Array.from(root.querySelectorAll(selector));
+  // Prefer innermost role-marked message when wrappers also carry roles.
+  const turns=all.filter(el=>!all.some(other=>other!==el&&el.contains(other)));
+  const last=turns[turns.length-1];
+  if(!last)return {calls:[],state:'no-turns'};
+  const role=last.getAttribute('data-message-author-role')||last.getAttribute('data-turn')||last.getAttribute('data-testid')?.replace(/-message$/,'');
+  if(role!=='assistant')return {calls:[],state:'waiting-assistant'};
+  const found=new Map();
+  const add=raw=>{const c=parse(raw);if(c)found.set(JSON.stringify(c),c);};
+  for(const block of last.querySelectorAll('pre,code,[data-testid*="code-block"],[class*="code-block"]')){
+    add(block.textContent||'');
+    add(block.innerText||'');
+  }
+  // Alternate rendered blocks often expose a complete one-line JSON as plain text.
+  // Never search user messages, arbitrary whole-page text, or partial JSON fragments.
+  for(const line of (last.innerText||'').split(/\r?\n/)){
+    if(line.trim().startsWith('{')&&line.trim().endsWith('}'))add(line);
+  }
+  const calls=Array.from(found.values());
+  return {calls,state:calls.length===1?'ready':calls.length>1?'multiple':'no-json'};
+}
+const api={parse,extract};
+if(typeof module==='object'&&module.exports)module.exports=api;else root.AWBRequests=api;
+})(globalThis);
