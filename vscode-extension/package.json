@@ -2,7 +2,7 @@
   "name": "ai-workspace-bridge",
   "displayName": "AI Workspace Bridge",
   "description": "User-approved local workspace bridge for AI chat",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "eugenevinsant-design",
   "engines": {
     "vscode": "^1.90.0"
@@ -66,6 +66,14 @@
       {
         "command": "awb.resumeByLink",
         "title": "AI Workspace Bridge: Resume Conversation by URL"
+      },
+      {
+        "command": "awb.checkUpdates",
+        "title": "AI Workspace Bridge: Check for Updates"
+      },
+      {
+        "command": "awb.switchProject",
+        "title": "AI Workspace Bridge: Switch Workspace Folder"
       }
     ],
     "viewsContainers": {
@@ -84,10 +92,21 @@
           "name": "ChatGPT Bridge"
         }
       ]
+    },
+    "configuration": {
+      "title": "AI Workspace Bridge",
+      "properties": {
+        "awb.checkUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check public GitHub releases at most once per day; never installs automatically."
+        }
+      }
     }
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node --test e2e/*.test.js"
   },
   "repository": {
     "type": "git",

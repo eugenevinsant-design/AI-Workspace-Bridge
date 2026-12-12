@@ -106,8 +106,12 @@ async function handle(m,sender){
     const latest=await get(id);
     if(!latest||latest.token!==session.token||latest.pendingCall?.id!==pending.id)throw Error('Session replaced');
     if(receipt.http!==200)return {ok:false,error:receipt.data.error||'Receipt unavailable'};
-    if(receipt.data.state==='done')return {ok:true,state:'done',result:{id:pending.id,...receipt.data.body}};
+    if(receipt.data.state==='done')return {ok:true,state:'done',sendAttempted:pending.sendAttempted===true,result:{id:pending.id,...receipt.data.body}};
     return {ok:true,state:receipt.data.state};
+  }
+  if(m.type==='markSubmission'){
+    if(!conv||session.pendingCall?.id!==m.id||session.pendingCall.conversation!==conv||!session.autoReturn||session.pendingCall.sendAttempted)throw Error('Submission unavailable or already attempted');
+    session.pendingCall.sendAttempted=true;await set(id,session);return {ok:true};
   }
   if(m.type==='ackResult'){
     if(session.pendingCall?.id!==m.id||session.pendingCall.conversation!==conv)throw Error('No matching result');

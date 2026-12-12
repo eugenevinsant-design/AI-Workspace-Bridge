@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Workspace Bridge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Connect a dedicated ChatGPT tab to locally approved VS Code tools",
   "action": {
     "default_title": "Open AI Workspace Bridge"

@@ -28,6 +28,7 @@ function extract(doc){
   const found=new Map();
   const add=raw=>{const c=parse(raw);if(c)found.set(JSON.stringify(c),c);};
   for(const block of last.querySelectorAll('pre,code,[data-testid*="code-block"],[class*="code-block"]')){
+    if(block.closest?.('[data-message-author-role="user"],[data-turn="user"],[data-testid="user-message"],form,[contenteditable="true"]'))continue;
     add(block.textContent||'');
     add(block.innerText||'');
   }
@@ -44,6 +45,7 @@ function extract(doc){
 function extractUnverified(root){
   const found=new Map();
   for(const block of root.querySelectorAll('pre code,pre')){
+    if(block.closest?.('[data-message-author-role="user"],[data-turn="user"],[data-testid="user-message"],form,[contenteditable="true"]'))continue;
     if(typeof block.getClientRects==='function'&&!block.getClientRects().length)continue;
     const c=parse(block.textContent||'')||parse(block.innerText||'');
     if(c)found.set(JSON.stringify(c),c);

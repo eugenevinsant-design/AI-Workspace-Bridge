@@ -61,7 +61,7 @@
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
   const empty=el=>editor.empty(el);
   const draftText=el=>el?.tagName==='TEXTAREA'?el.value:(el?.innerText??el?.textContent??'');
-  const resultMatches=(el,value)=>!!el&&(editor.matches(el,value)||relay.matchesResult(draftText(el),value));
+  const resultMatches=(el,value)=>!!el&&(relay.matchesResult(draftText(el),value)||relay.matchesResult(el.textContent,value));
   function pageText(){return (document.querySelector('main')||document.body).innerText||'';}
   function explainError(e){
     const reason=String(e?.message||e||'Неизвестная ошибка');
@@ -225,9 +225,9 @@
     }catch(e){seen.add(c.id);status.textContent='Связь прервана: '+explainError(e)+'. Проверяем журнал.';}
     finally{busy=false;}
   }
-  function receiveResult(data){
+  function receiveResult(data,attempted=false){
     result='AWB_RESULT\n'+JSON.stringify(data,null,2);resultSignature=relay.resultSignature(result);
-    receiptWasPresent=false;sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;
+    receiptWasPresent=false;sendAttempted=attempted;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;
     status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');
   }
   async function recoverResult(){
@@ -236,7 +236,7 @@
     try{
       const r=await msg({type:'recover',id:pendingReceipt});
       if(!r?.ok){status.textContent='Не удалось восстановить результат: '+(r?.error||'нет связи')+'. Откройте сеанс заново; проверьте состояние файлов.';return;}
-      if(r.state==='done'){receiveResult(r.result);return;}
+      if(r.state==='done'){receiveResult(r.result,r.sendAttempted===true);return;}
       status.textContent=r.state==='pending'?'Операция ещё выполняется.':'Результат неизвестен или отозван. Не повторяйте изменения без проверки.';
     }catch(e){status.textContent='Восстановление: '+explainError(e);}
     finally{recovering=false;}
@@ -279,7 +279,12 @@
         if(disposed||!boundChat()||!autoReturn.checked||generating()||result!==exact||!input||!resultMatches(input,exact))return;
         if(button){
           // Mark before clicking; never retry automatically if the outcome is uncertain.
-          sendAttempted=true;button.click();
+          sendAttempted=true;
+          const marked=await msg({type:'markSubmission',id:pendingReceipt});
+          if(!marked?.ok){status.textContent='Не удалось зарегистрировать отправку. Повторный клик заблокирован.';return;}
+          const actual=sendButton();
+          if(disposed||!boundChat()||!autoReturn.checked||generating()||result!==exact||!resultMatches(composer(),exact)||!actual){status.textContent='Состояние редактора изменилось. Проверьте результат вручную.';return;}
+          actual.click();
           status.textContent='Результат передан на отправку. Проверяем его появление в разговоре.';return;
         }
       }

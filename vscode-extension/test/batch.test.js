@@ -19,7 +19,7 @@ test('batch validates before execution and classifies only read-only batches as 
   const read=op('read_file',{path:'a.py'}),write=op('write_file',{path:'c.py',content:'c=1',expected_sha256:null});
   assert.equal(isReadOnly(validate(batch(read))),true);
   assert.equal(isReadOnly(validate(batch(read,write))),false);
-  for(const invalid of [batch(),batch(...Array(9).fill(read)),batch(op('run_process',{program:'node',args:[]})),batch(batch(read)),batch(write,write),batch(op('read_file',{path:'../x'}))])assert.throws(()=>validate(invalid));
+  for(const invalid of [batch(),batch(...Array(25).fill(read)),batch(op('run_process',{program:'node',args:[]})),batch(batch(read)),batch(write,write),batch(op('read_file',{path:'../x'}))])assert.throws(()=>validate(invalid));
 });
 test('batch reads and writes several files with individual results',async t=>{
   const root=await fixture(t);
