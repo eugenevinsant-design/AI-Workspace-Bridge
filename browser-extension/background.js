@@ -52,19 +52,24 @@ async function handle(m,sender){
   if(!allowedChat(sender))throw Error('Unsupported sender');
   const session=await get(id);
   if(!session)return {ok:false,error:'Open a new ChatGPT session from VS Code.'};
-  const u=new URL(sender.url), conv=u.pathname.match(/^\/c\/([^/]+)\/?$/)?.[1]||null;
+  // sender.url can describe the original document after SPA navigation.
+  // Read the current tab URL as well, and require the expected origin.
+  const tab=await chrome.tabs.get(id);
+  const u=new URL(tab.url||sender.url);
+  if(u.origin!=='https://chatgpt.com')throw Error('ChatGPT tab is no longer active');
+  const conv=u.pathname.match(/^\/c\/([^/]+)\/?$/)?.[1]||null;
   if(session.conversation&&session.conversation!==conv)throw Error('This session belongs to another chat. Reopen from VS Code.');
   if(m.type==='hello'){
     const status=await request('/status',{},session.token);
     if(status.http!==200){await chrome.storage.session.remove(key(id));throw Error('Session expired. Reopen from VS Code.');}
-    return {ok:true,prompt:session.bootstrap&&u.pathname==='/'?PROMPT:null};
+    return {ok:true,prompt:session.bootstrap&&u.pathname==='/'?PROMPT:null,instruction:PROMPT,conversation:session.conversation,seen:session.seen,bootstrapPending:session.bootstrap};
   }
   if(m.type==='bootstrapDone'){
     if(!session.bootstrap||u.pathname!=='/')return {ok:false};
     session.bootstrap=false;await set(id,session);return {ok:true};
   }
   if(m.type==='call'){
-    if(session.bootstrap||!validCall(m.call)||!conv)throw Error('Complete ChatGPT setup and use a valid request first');
+    if(session.bootstrap||!validCall(m.call)||!conv||m.conversation!==conv)throw Error('Complete ChatGPT setup and use a valid request first');
     if(inFlight.has(id)||session.seen.includes(m.call.id))throw Error('Request already handled or pending');
     if(session.seen.length>=200)throw Error('Session limit reached. Reopen from VS Code.');
     session.conversation=conv;session.seen.push(m.call.id);inFlight.add(id);

@@ -35,6 +35,21 @@ function extract(doc){
   const calls=Array.from(found.values());
   return {calls,state:calls.length===1?'ready':calls.length>1?'multiple':'no-json'};
 }
-const api={parse,extract};
+function conversationId(path){
+  return typeof path==='string'?path.match(/^\/c\/([^/]+)\/?$/)?.[1]||null:null;
+}
+function canUseConversation(bound,path){
+  const current=conversationId(path);
+  return Boolean(current&&(!bound||bound===current));
+}
+function hasSetup(doc,instruction){
+  if(typeof instruction!=='string'||!instruction)return false;
+  const root=doc.querySelector('main')||doc;
+  const turns=Array.from(root.querySelectorAll('[data-message-author-role="user"],[data-turn="user"],[data-testid="user-message"]'));
+  const first=turns.find(el=>!turns.some(other=>other!==el&&el.contains(other)));
+  const normalize=s=>String(s??'').replace(/\s+/g,' ').trim();
+  return Boolean(first&&normalize(first.innerText||first.textContent)===normalize(instruction));
+}
+const api={parse,extract,conversationId,canUseConversation,hasSetup};
 if(typeof module==='object'&&module.exports)module.exports=api;else root.AWBRequests=api;
 })(globalThis);

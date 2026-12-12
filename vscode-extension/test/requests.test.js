@@ -22,3 +22,18 @@ test('extracts alternate rendering and deduplicates nested code blocks',()=>{
 test('never extracts requests from user messages',()=>{
   assert.equal(extract(fixture('user',[sample],sample)).calls.length,0);
 });
+
+test('conversation remains unbound through provisional navigation and is locked after dispatch',()=>{
+  const {conversationId,canUseConversation}=require('../../browser-extension/requests');
+  assert.equal(conversationId('/'),null);
+  assert.equal(canUseConversation(null,'/c/provisional'),true);
+  assert.equal(canUseConversation(null,'/c/final'),true);
+  assert.equal(canUseConversation('final','/c/final'),true);
+  assert.equal(canUseConversation('final','/c/other'),false);
+  assert.equal(canUseConversation('final','/'),false);
+});
+test('automatic first call requires the original setup message',()=>{
+  const {hasSetup}=require('../../browser-extension/requests');
+  assert.equal(hasSetup(fixture('user',[],'first instruction'),'first instruction'),true);
+  assert.equal(hasSetup(fixture('user',[],'another message'),'first instruction'),false);
+});

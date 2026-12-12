@@ -25,11 +25,12 @@
   const insert=node('button','Вставить результат в чат');insert.disabled=true;
   const copyResult=node('button','Копировать результат');copyResult.disabled=true;
   const disconnect=node('button','Отключить');
-  let pending=null,busy=false,result='',seen=new Set(),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!bootstrap,disposed=false;
+  let pending=null,busy=false,result='',seen=new Set(hello.seen||[]),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!hello.bootstrapPending,disposed=false;
   const editor=globalThis.AWBComposer, requests=globalThis.AWBRequests;
-  let conversation=null,manualOpen=false;
-  const currentConversation=()=>location.pathname.match(/^\/c\/([^/]+)\/?$/)?.[1]||null;
-  function sameChat(){const id=currentConversation();if(!id)return false;if(!conversation)conversation=id;return conversation===id;}
+  let conversation=hello.conversation||null,manualOpen=false;
+  const currentConversation=()=>requests.conversationId(location.pathname);
+  function sameChat(){return requests.canUseConversation(conversation,location.pathname);}
+  function boundChat(){return Boolean(conversation&&conversation===currentConversation());}
   const composer=()=>editor.find(document);
   const sendButton=()=>document.querySelector('button[data-testid="send-button"]:not([disabled])');
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
@@ -77,11 +78,12 @@
     const fresh=calls.filter(c=>!seen.has(c.id));
     diagnostics.textContent=state==='no-turns'?'Разметка сообщений не распознана. Можно передать JSON вручную.':state==='waiting-assistant'?'Ожидаем ответ ChatGPT.':state==='multiple'?'Найдено несколько запросов; автоматическая передача отключена.':state==='no-json'?'В последнем ответе JSON не найден.':'JSON найден: '+calls.length;
     if(calls.length!==1||fresh.length!==1){pending=null;run.disabled=true;candidateKey='';return;}
-    const c=fresh[0], k=JSON.stringify(c);
+    const c=fresh[0], k=currentConversation()+':'+JSON.stringify(c);
     if(k!==candidateKey){candidateKey=k;stableSince=Date.now();pending=null;run.disabled=true;return;}
     if(Date.now()-stableSince<1000)return;
     pending=c;run.disabled=false;status.textContent='Запрос: '+c.action+' · '+c.id;
-    if(auto.checked)execute();
+    if(auto.checked&&(conversation||requests.hasSetup(document,hello.instruction)))execute();
+    else if(auto.checked&&!conversation)diagnostics.textContent='JSON найден. Для первой привязки нажмите «Передать запрос» (инструкция не подтверждена в DOM).';
   }
   manual.addEventListener('click',()=>{
     manualOpen=!manualOpen;manualInput.hidden=!manualOpen;manualRun.hidden=!manualOpen;
@@ -94,15 +96,15 @@
     pending=c;manualOpen=false;manualInput.value='';manualInput.hidden=true;manualRun.hidden=true;execute();
   });
   async function execute(){
-    if(busy||!pending||disposed||result||!sameChat()||generating())return;const c=pending;pending=null;seen.add(c.id);busy=true;run.disabled=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
-    try{const r=await msg({type:'call',call:c});result='AWB_RESULT\n'+JSON.stringify(r?.ok?r.result:{id:c.id,status:'error',error:r?.error||'Bridge unavailable'},null,2);review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;status.textContent='Проверьте результат перед отправкой в ChatGPT.';}
+    if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;conversation=target;const c=pending;pending=null;seen.add(c.id);busy=true;run.disabled=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
+    try{const r=await msg({type:'call',call:c,conversation:target});result='AWB_RESULT\n'+JSON.stringify(r?.ok?r.result:{id:c.id,status:'error',error:r?.error||'Bridge unavailable'},null,2);review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;status.textContent='Проверьте результат перед отправкой в ChatGPT.';}
     catch(e){status.textContent='Ошибка: '+e.message;}
     finally{busy=false;}
   }
   run.addEventListener('click',execute);
-  insert.addEventListener('click',()=>{if(!result||!sameChat())return;if(put(result)){result='';review.value='';review.hidden=true;insert.disabled=true;copyResult.disabled=true;status.textContent='Результат вставлен. Проверьте и нажмите Enter.';}else status.textContent='Очистите поле ввода чата, затем повторите.';});
+  insert.addEventListener('click',()=>{if(!result||!boundChat())return;if(put(result)){result='';review.value='';review.hidden=true;insert.disabled=true;copyResult.disabled=true;status.textContent='Результат вставлен. Проверьте и нажмите Enter.';}else status.textContent='Очистите поле ввода чата, затем повторите.';});
   copyResult.addEventListener('click',async()=>{
-    if(!result||!sameChat())return;
+    if(!result||!boundChat())return;
     try{await navigator.clipboard.writeText(result);status.textContent='Результат скопирован. Проверьте и вставьте в этот чат.';}
     catch{review.focus();review.select();status.textContent='Скопируйте выделенный результат Ctrl+C.';}
   });
