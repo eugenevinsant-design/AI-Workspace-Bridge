@@ -40,3 +40,21 @@ test('direct browser pairing page is tied to a valid ticket and configured exten
   const accepted=await pair('chrome-extension://'+id);assert.equal(accepted.status,200);assert.equal((await accepted.json()).token,s.token);
   assert.equal((await pair('chrome-extension://'+id)).status,401);
 });
+
+test('auto exchange consent is scoped to the issued pairing ticket and never implicit',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'awb-auto-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100}));
+  const s=await startServer({root,port:0,approve:async()=>false});t.after(()=>s.stop());
+  const id='a'.repeat(32),base='http://127.0.0.1:'+s.port;
+  const pair=ticket=>fetch(base+'/pair',{method:'POST',headers:{Origin:'chrome-extension://'+id,'Content-Type':'application/json'},body:JSON.stringify({ticket,autoExchange:true})});
+  const first=s.issueTicket(id,{autoExchange:true});
+  const manual=s.issueTicket(id);
+  assert.equal((await pair(first)).status,401);
+  assert.equal((await (await pair(manual)).json()).autoExchange,false);
+  const automatic=s.issueTicket(id,{autoExchange:true});
+  const data=await (await pair(automatic)).json();
+  assert.equal(data.autoExchange,true);
+  assert.equal(s.readAccess,false);
+  assert.equal((await pair(automatic)).status,401);
+  assert.equal((await (await pair(s.issueTicket(id))).json()).autoExchange,false);
+});

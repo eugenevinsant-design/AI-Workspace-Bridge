@@ -2,7 +2,7 @@
   "name": "ai-workspace-bridge",
   "displayName": "AI Workspace Bridge",
   "description": "User-approved local workspace bridge for AI chat",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "eugenevinsant-design",
   "engines": {
     "vscode": "^1.90.0"
@@ -54,6 +54,10 @@
       {
         "command": "awb.revokeRead",
         "title": "AI Workspace Bridge: Revoke Session Read Access"
+      },
+      {
+        "command": "awb.openChatAuto",
+        "title": "AI Workspace Bridge: Open ChatGPT with Auto Exchange"
       }
     ],
     "viewsContainers": {

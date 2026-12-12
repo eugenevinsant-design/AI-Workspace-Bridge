@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const {PORT,MAX_BODY,validate,authorized,perform,isReadOnly} = require('./core');
 function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port=PORT}) {
   let token=crypto.randomBytes(32).toString('hex');
-  let busy=false, active=true, ticket=null, expires=0, targetExtension=null;
+  let busy=false, active=true, ticket=null, expires=0, targetExtension=null, ticketAutoExchange=false;
   let readGrant=false, grantEpoch=0;
   function revokeReadAccess(){readGrant=false;grantEpoch++;audit('Session read access revoked');}
   const server=http.createServer(async(req,res)=>{
@@ -41,8 +41,9 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
         let body='',n=0;for await(const chunk of req){n+=chunk.length;if(n>1024)return send(413,{status:'error',error:'Pair request too large'});body+=chunk.toString('utf8');}
         const offered=JSON.parse(body).ticket;
         if(!ticket||Date.now()>expires||typeof offered!=='string'||offered.length!==64||!authorized('Bearer '+offered,ticket)){audit('Pair rejected: invalid or expired ticket');return send(401,{status:'error',error:'Expired or invalid pairing ticket'});}
-        ticket=null;expires=0;targetExtension=null;audit('Browser paired');
-        return send(200,{status:'success',token});
+        const autoExchange=ticketAutoExchange;
+        ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;audit('Browser paired'+(autoExchange?' · auto exchange authorized':''));
+        return send(200,{status:'success',token,autoExchange});
       }
       if(busy) return send(409,{status:'error',error:'Another request is pending'});
       busy=true;owns=true;
@@ -69,7 +70,7 @@ function startServer({root,approve,terminal,audit=()=>{},canAccess=()=>true,port
   server.headersTimeout=10000;server.requestTimeout=15000;server.maxHeadersCount=30;
   return new Promise((ok,fail)=>{
     server.once('error',fail);
-    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');revokeReadAccess();targetExtension=extensionId;token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;server.close();server.closeAllConnections?.();}});});
+    server.listen(port,'127.0.0.1',()=>{server.removeListener('error',fail);server.on('error',()=>audit('Server error'));ok({get token(){return token;},get readAccess(){return active&&readGrant;},revokeReadAccess,port:server.address().port,issueTicket(extensionId=null,{autoExchange=false}={}){if(!active)throw Error('Bridge stopped');if(extensionId!==null&&!/^[a-p]{32}$/.test(extensionId))throw Error('Invalid browser extension ID');revokeReadAccess();targetExtension=extensionId;ticketAutoExchange=Boolean(extensionId&&autoExchange===true);token=crypto.randomBytes(32).toString('hex');ticket=crypto.randomBytes(32).toString('hex');expires=Date.now()+90000;audit('New pairing ticket issued');return ticket;},stop(){active=false;revokeReadAccess();ticket=null;expires=0;targetExtension=null;ticketAutoExchange=false;server.close();server.closeAllConnections?.();}});});
   });
 }
 module.exports={startServer};

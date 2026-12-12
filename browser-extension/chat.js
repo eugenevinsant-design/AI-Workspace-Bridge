@@ -5,16 +5,16 @@
   const hello=await msg({type:'hello'}).catch(()=>null);
   if(!hello?.ok)return;
   // This panel is injected only in the dedicated paired tab.
-  const host=document.createElement('div');host.style.cssText='position:fixed;right:16px;bottom:110px;z-index:2147483646;width:320px;max-width:90vw';
+  const host=document.createElement('div');host.style.cssText='position:fixed;right:16px;bottom:110px;z-index:2147483646;width:320px;max-width:90vw;pointer-events:auto';
   const shadow=host.attachShadow({mode:'closed'});
-  const style=document.createElement('style');style.textContent=':host{font:13px system-ui}section{background:#10242e;color:#eef7ff;border:1px solid #269c9b;border-radius:12px;padding:12px;box-shadow:0 6px 24px #0005}h3{margin:0 0 8px;color:#75efcf;font-size:15px}p{margin:8px 0;overflow-wrap:anywhere}button{background:#14776d;color:white;border:0;border-radius:6px;padding:7px;margin:3px;cursor:pointer}button:disabled{opacity:.5;cursor:default}textarea{width:100%;box-sizing:border-box;min-height:110px;max-height:200px;background:#142f3b;color:white;resize:vertical}label{display:block}';
+  const style=document.createElement('style');style.textContent=':host{font:13px system-ui}section{background:#10242e;color:#eef7ff;border:1px solid #269c9b;border-radius:12px;padding:12px;box-shadow:0 6px 24px #0005}h3{margin:0 0 8px;color:#75efcf;font-size:15px}p{margin:8px 0;overflow-wrap:anywhere}button{background:#14776d;color:white;border:0;border-radius:6px;padding:7px;margin:3px;cursor:pointer}button:disabled{opacity:.5;cursor:default}textarea{width:100%;box-sizing:border-box;min-height:110px;max-height:200px;background:#142f3b;color:white;resize:vertical}label{display:block;cursor:pointer;margin:4px 0}section{max-height:70vh;overflow:auto}input[type=checkbox]{appearance:auto;pointer-events:auto;cursor:pointer}button,input,textarea,select{pointer-events:auto}';
   shadow.append(style);const section=document.createElement('section');shadow.append(section);document.body.append(host);
   const node=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;section.append(e);return e;};
   node('h3','AI Workspace Bridge '+chrome.runtime.getManifest().version+' · Connected');
   const status=node('p','Ожидание запроса ChatGPT');
   const setup=node('button','Вставить инструкцию');setup.hidden=!hello.prompt;
   const copySetup=node('button','Копировать инструкцию');copySetup.hidden=!hello.prompt;
-  const autoLabel=node('label','Автоматически передавать запросы на подтверждение в VS Code');
+  const autoLabel=node('label','Автоматически передавать запросы в VS Code с учётом разрешений');
   const auto=document.createElement('input');auto.type='checkbox';auto.checked=true;autoLabel.prepend(auto);
   function toggle(label,checked){
     const l=node('label',label), input=document.createElement('input');
@@ -22,7 +22,14 @@
   }
   const autoUnknown=toggle('Автопередача JSON с меткой сессии, даже если автор не определён',hello.autoUnverified===true);
   const autoReturn=toggle('Автоматически отправлять результаты в ChatGPT (включая код и вывод команд)',hello.autoReturn===true);
+  const notice=node('p','Автообмен отправляет результаты разрешённых операций в ChatGPT, включая код и вывод команд. Не включайте для конфиденциальных проектов.');
+  notice.style.fontSize='12px';
   const enableAll=node('button','Включить полный автообмен');
+  const prefStatus=node('p',hello.autoUnverified&&hello.autoReturn?'Автообмен активен (разрешён при подключении).':'Автообмен выключен или включён частично.');
+  prefStatus.setAttribute('role','status');
+  const checkLink=node('button','Проверить подключение');
+  // Keep the extension panel's own interactions local to the shadow tree.
+  for(const name of ['click','pointerdown','pointerup','keydown','keyup','change'])section.addEventListener(name,e=>e.stopPropagation());
   const run=node('button','Передать запрос');run.disabled=true;
   const manual=node('button','Ввести JSON вручную');
   const manualInput=document.createElement('textarea');manualInput.placeholder='Вставьте JSON из ответа ChatGPT';manualInput.hidden=true;section.append(manualInput);
@@ -49,21 +56,47 @@
   const draftText=el=>el?.tagName==='TEXTAREA'?el.value:(el?.innerText??el?.textContent??'');
   const resultMatches=(el,value)=>!!el&&(editor.matches(el,value)||relay.matchesResult(draftText(el),value));
   function pageText(){return (document.querySelector('main')||document.body).innerText||'';}
+  function explainError(e){
+    const reason=String(e?.message||e||'Неизвестная ошибка');
+    if(/context invalidated|receiving end|message port closed|extension context/i.test(reason))return 'Скрипт старой вкладки отключён после обновления. Закройте эту вкладку и откройте ChatGPT из VS Code.';
+    return reason;
+  }
   async function savePreferences(){
     if(prefBusy||disposed)return;
-    prefBusy=true;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=true;
+    const wanted={autoUnverified:autoUnknown.checked,autoReturn:autoReturn.checked};
+    prefBusy=true;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=checkLink.disabled=true;
+    prefStatus.textContent='Сохраняем настройки…';
     try{
-      const reply=await msg({type:'preferences',autoUnverified:autoUnknown.checked,autoReturn:autoReturn.checked});
+      const reply=await msg({type:'preferences',...wanted});
       if(!reply?.ok)throw Error(reply?.error||'Не удалось сохранить режим');
-      status.textContent=autoReturn.checked?'Автообмен включён. Каждая операция требует подтверждения VS Code.':'Автоматическая отправка результатов выключена.';
-    }catch(e){autoUnknown.checked=autoReturn.checked=false;status.textContent=String(e.message||e);}
-    finally{prefBusy=false;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=false;}
+      autoUnknown.checked=reply.autoUnverified===true;autoReturn.checked=reply.autoReturn===true;
+      prefStatus.textContent=autoUnknown.checked&&autoReturn.checked?'Автообмен активен.':'Настройки сохранены. Автообмен включён частично или выключен.';
+    }catch(e){
+      // Fail closed on the page rather than pretending that a change succeeded.
+      autoUnknown.checked=autoReturn.checked=false;
+      prefStatus.textContent='Настройки не сохранены: '+explainError(e);
+    }finally{prefBusy=false;autoUnknown.disabled=autoReturn.disabled=enableAll.disabled=checkLink.disabled=false;}
   }
   autoUnknown.addEventListener('change',savePreferences);
   autoReturn.addEventListener('change',savePreferences);
   enableAll.addEventListener('click',async()=>{
-    if(!window.confirm('Включить автообмен на эту сессию? JSON с меткой сессии будет автоматически передаваться на подтверждение VS Code. Одобренные операции могут отправить имена файлов, исходный код и вывод команд в ChatGPT. Не одобряйте работу с конфиденциальными данными.'))return;
-    auto.checked=autoUnknown.checked=autoReturn.checked=true;await savePreferences();
+    // This explicitly labelled action has its disclosure alongside the button.
+    // Avoid window.confirm, which may be suppressed by a browser/site.
+    if(prefBusy||disposed)return;
+    auto.checked=autoUnknown.checked=autoReturn.checked=true;
+    await savePreferences();
+  });
+  checkLink.addEventListener('click',async()=>{
+    if(prefBusy||disposed)return;
+    checkLink.disabled=true;
+    try{
+      const reply=await msg({type:'hello'});
+      if(!reply?.ok)throw Error(reply?.error||'Нет активной сессии');
+      if(reply.prefix!==hello.prefix)throw Error('Сессия изменилась. Откройте ChatGPT из VS Code заново.');
+      autoUnknown.checked=reply.autoUnverified===true;autoReturn.checked=reply.autoReturn===true;
+      prefStatus.textContent='Связь с VS Code подтверждена. Автообмен '+(autoUnknown.checked&&autoReturn.checked?'активен.':'выключен или включён частично.');
+    }catch(e){autoUnknown.checked=autoReturn.checked=false;prefStatus.textContent='Нет связи: '+explainError(e);}
+    finally{checkLink.disabled=false;}
   });
   const put=text=>!generating()&&editor.put(document,text);
   let settingUp=false;
@@ -178,7 +211,7 @@
   async function execute(){
     if(busy||!pending||disposed||result||!sameChat()||generating())return;const target=currentConversation();if(!target)return;const c=pending, automaticUnknown=unverifiedAuto;clearCandidate();busy=true;status.textContent='Подтвердите операцию в VS Code: '+c.action;
     try{const r=await msg({type:'call',call:c,conversation:target,unverifiedAuto:automaticUnknown});if(!r?.ok){seen.add(c.id);status.textContent='Запрос не принят: '+(r?.error||'Bridge unavailable')+'. Повторите с новым id; не повторяйте операции записи вслепую.';return;}conversation=target;seen.add(c.id);result='AWB_RESULT\n'+JSON.stringify(r.result,null,2);resultSignature=relay.resultSignature(result);receiptWasPresent=relay.hasReceipt(pageText(),resultSignature);sendAttempted=false;review.value=result;review.hidden=false;insert.disabled=false;copyResult.disabled=false;acknowledge.hidden=false;status.textContent='Результат получен. '+(autoReturn.checked?'Автовозврат включён.':'Проверьте перед отправкой в ChatGPT.');}
-    catch(e){status.textContent='Ошибка: '+e.message;}
+    catch(e){seen.add(c.id);status.textContent='Ошибка передачи (не повторяется автоматически): '+explainError(e);}
     finally{busy=false;}
   }
   function clearResult(){
@@ -202,7 +235,8 @@
     autoSending=true;
     try{
       const permission=await msg({type:'canReturn',conversation});
-      if(!permission?.ok||!result||!boundChat()||disposed||!autoReturn.checked||generating())return;
+      if(!permission?.ok){status.textContent='Автовозврат не разрешён или сессия недоступна. Проверьте подключение.';sendAttempted=true;return;}
+      if(!result||!boundChat()||disposed||!autoReturn.checked||generating())return;
       const exact=result,current=composer();
       if(!current||(!empty(current)&&!resultMatches(current,exact)))return;
       if(!resultMatches(current,exact)){put(exact);if(!resultMatches(composer(),exact)){status.textContent='Не удалось подтвердить точную вставку результата. Проверьте поле ввода.';sendAttempted=true;return;}}

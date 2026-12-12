@@ -15,6 +15,28 @@ function activate(context){
     const value=id.trim();await context.globalState.update('awb.browserExtensionId',value);
     return value;
   }
+  let opening=false;
+  async function openChat(autoExchange=false){
+    if(opening)return;
+    opening=true;
+    try{
+      if(!session)await commands['awb.start']();
+      if(!session)return;
+      const selectedSession=session;
+      const root=vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const extensionId=context.globalState.get('awb.browserExtensionId')||await configureBrowser();
+      if(!extensionId||session!==selectedSession)return;
+      if(autoExchange){
+        const choice=await vscode.window.showWarningMessage('Включить двусторонний автообмен с ChatGPT?',{modal:true,detail:'Проект: '+root+'\n\nКоманды с меткой новой сессии будут передаваться автоматически. Результаты разрешённых операций, включая исходный код и вывод команд, могут автоматически отправляться в ChatGPT. Не используйте для конфиденциальных данных. Чтение требует разрешения на сессию, запись и запуск команд — отдельного подтверждения. Режим действует для одного подключения.'},'Включить и открыть ChatGPT');
+        if(choice!=='Включить и открыть ChatGPT')return;
+      }
+      if(session!==selectedSession||!vscode.workspace.isTrusted||vscode.workspace.workspaceFolders?.length!==1||vscode.workspace.workspaceFolders[0].uri.fsPath!==root)return;
+      const ticket=selectedSession.issueTicket(extensionId,{autoExchange});
+      if(process.platform==='win32'){await openEdge(extensionId,ticket);channel.appendLine('Microsoft Edge launched directly');}
+      else{const ok=await vscode.env.openExternal(vscode.Uri.parse('http://127.0.0.1:'+selectedSession.port+'/connect-direct/'+ticket));if(!ok)throw Error('Browser did not open');}
+    }catch(e){vscode.window.showErrorMessage('Open ChatGPT failed: '+e.message);}
+    finally{opening=false;}
+  }
   const commands={
     'awb.start':async()=>{
       if(session||starting)return;
@@ -52,18 +74,14 @@ function activate(context){
     'awb.showLog':()=>channel.show(),
     'awb.revokeRead':()=>{if(session){session.revokeReadAccess();refresh();vscode.window.showInformationMessage('Разрешение на чтение отозвано. Следующая операция снова потребует подтверждения.');}},
     'awb.configureBrowser':async()=>{if(await configureBrowser())vscode.window.showInformationMessage('Browser extension ID saved.');},
-    'awb.openChat':async()=>{
-      if(!session)await commands['awb.start']();
-      if(!session)return;
-      const extensionId=context.globalState.get('awb.browserExtensionId')||await configureBrowser();
-      if(!extensionId)return;
-      try{const ticket=session.issueTicket(extensionId);if(process.platform==='win32'){await openEdge(extensionId,ticket);channel.appendLine('Microsoft Edge launched directly');}else{const ok=await vscode.env.openExternal(vscode.Uri.parse(`http://127.0.0.1:${session.port}/connect-direct/${ticket}`));if(!ok)throw Error('Browser did not open');}}catch(e){vscode.window.showErrorMessage('Open ChatGPT failed: '+e.message);}
-    }
+    'awb.openChat':()=>openChat(false),
+    'awb.openChatAuto':()=>openChat(true)
   };
   const changed=new vscode.EventEmitter();
   refresh=()=>changed.fire();
   const provider={onDidChangeTreeData:changed.event,getChildren:()=>[
-    {label:'Открыть ChatGPT',cmd:'awb.openChat',icon:'link-external'},
+    {label:'Открыть ChatGPT · автообмен',cmd:'awb.openChatAuto',icon:'sync'},
+    {label:'Открыть ChatGPT · ручной режим',cmd:'awb.openChat',icon:'link-external'},
     {label:session?'Сервер работает':'Сервер остановлен',cmd:session?'awb.showLog':'awb.start',icon:session?'check':'debug-start'},
     {label:'Настроить браузер',cmd:'awb.configureBrowser',icon:'settings-gear'},
     {label:session?.readAccess?'Чтение разрешено · Отозвать':'Чтение требует подтверждения',cmd:session?.readAccess?'awb.revokeRead':'awb.showLog',icon:session?.readAccess?'unlock':'lock'},

@@ -8,8 +8,8 @@ const key=id=>'awb-tab-'+id;
 async function get(id){return (await chrome.storage.session.get(key(id)))[key(id)];}
 async function set(id,v){await chrome.storage.session.set({[key(id)]:v});}
 const inFlight=new Set();
-async function request(path,body,token){
-  const r=await fetch(ORIGIN+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(path==='/pair'?{'X-AWB-Pair':'1'}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
+async function request(path,body,token,timeout=120000){
+  const r=await fetch(ORIGIN+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(path==='/pair'?{'X-AWB-Pair':'1'}:{})},body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(timeout)});
   const data=await r.json();return {http:r.status,data};
 }
 function allowedChat(sender){try{return sender.frameId===0&&Number.isInteger(sender.tab?.id)&&new URL(sender.url).origin==='https://chatgpt.com';}catch{return false;}}
@@ -33,7 +33,7 @@ async function pairTab(id,ticket){
     const previous=await chrome.storage.session.get(null);
     const oldKeys=Object.keys(previous).filter(k=>k.startsWith('awb-tab-'));
     if(oldKeys.length)await chrome.storage.session.remove(oldKeys);
-    await set(id,{token:data.token,bootstrap:true,seen:[],conversation:null,prefix:'awb-'+crypto.randomUUID().slice(0,8)+'-',autoUnverified:false,autoReturn:false});
+    await set(id,{token:data.token,bootstrap:true,seen:[],conversation:null,prefix:'awb-'+crypto.randomUUID().slice(0,8)+'-',autoUnverified:data.autoExchange===true,autoReturn:data.autoExchange===true});
     await chrome.tabs.update(id,{url:CHAT});
     return {ok:true};
   })();
@@ -73,15 +73,22 @@ async function handle(m,sender){
     session.bootstrap=false;await set(id,session);return {ok:true};
   }
   if(m.type==='preferences'){
-    if(inFlight.has(id))throw Error('Wait for the current request');
-    session.autoUnverified=m.autoUnverified===true;
-    session.autoReturn=m.autoReturn===true;
-    await set(id,session);return {ok:true};
+    if(typeof m.autoUnverified!=='boolean'||typeof m.autoReturn!=='boolean')throw Error('Invalid settings');
+    if(inFlight.has(id))throw Error('Дождитесь завершения текущего запроса VS Code');
+    const status=await request('/status',{},session.token,5000);
+    if(status.http!==200)throw Error('Сессия истекла. Откройте ChatGPT из VS Code заново.');
+    const current=await get(id);
+    if(!current||current.token!==session.token||current.conversation!==session.conversation||inFlight.has(id))throw Error('Состояние сессии изменилось. Повторите после завершения операции.');
+    current.autoUnverified=m.autoUnverified;
+    current.autoReturn=m.autoReturn;
+    await set(id,current);
+    return {ok:true,autoUnverified:current.autoUnverified,autoReturn:current.autoReturn};
   }
   if(m.type==='canReturn'){
     if(!conv||session.conversation!==conv||m.conversation!==conv||!session.autoReturn)return {ok:false};
-    const status=await request('/status',{},session.token);
-    return {ok:status.http===200};
+    const status=await request('/status',{},session.token,5000);
+    const current=await get(id);
+    return {ok:status.http===200&&current?.token===session.token&&current?.autoReturn===true&&current?.conversation===conv};
   }
   if(m.type==='call'){
     if(session.bootstrap||!validCall(m.call)||!conv||m.conversation!==conv)throw Error('Complete ChatGPT setup and use a valid request first');
