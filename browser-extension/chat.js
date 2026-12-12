@@ -13,6 +13,7 @@
   node('h3','AI Workspace Bridge · Connected');
   const status=node('p','Ожидание запроса ChatGPT');
   const setup=node('button','Вставить инструкцию');setup.hidden=!hello.prompt;
+  const copySetup=node('button','Копировать инструкцию');copySetup.hidden=!hello.prompt;
   const autoLabel=node('label','Автоматически передавать запросы на подтверждение в VS Code');
   const auto=document.createElement('input');auto.type='checkbox';auto.checked=true;autoLabel.prepend(auto);
   const run=node('button','Передать запрос');run.disabled=true;
@@ -20,32 +21,45 @@
   const insert=node('button','Вставить результат в чат');insert.disabled=true;
   const disconnect=node('button','Отключить');
   let pending=null,busy=false,result='',seen=new Set(),candidateKey='',stableSince=0,bootstrap=hello.prompt,initialized=!bootstrap,disposed=false;
-  const composer=()=>document.querySelector('#prompt-textarea[contenteditable="true"],textarea#prompt-textarea');
-  const sendButton=()=>document.querySelector('button[data-testid="send-button"],button#composer-submit-button');
+  const editor=globalThis.AWBComposer;
+  const composer=()=>editor.find(document);
+  const sendButton=()=>document.querySelector('button[data-testid="send-button"]:not([disabled])');
   const generating=()=>!!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
-  function empty(el){return !(el.value??el.innerText??el.textContent??'').trim();}
-  function put(text){
-    const el=composer();if(!el||!empty(el)||generating())return false;
-    el.focus();
-    if(el instanceof HTMLTextAreaElement){Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,text);el.dispatchEvent(new Event('input',{bubbles:true}));}
-    else {if(!document.execCommand('insertText',false,text))return false;}
-    return (el.value??el.innerText??el.textContent??'').trim()===text.trim();
-  }
+  const empty=el=>editor.empty(el);
+  const put=text=>!generating()&&editor.put(document,text);
+  let settingUp=false;
   async function setupChat(){
-    if(!bootstrap||location.pathname!=='/'||generating())return;
-    const instruction=bootstrap;
-    if(!put(instruction)){status.textContent='Не удалось заполнить пустой чат. Откройте новый чат из VS Code.';return;}
-    const r=await msg({type:'bootstrapDone'});
-    if(!r?.ok){status.textContent='Сессия истекла. Откройте ChatGPT из VS Code повторно.';return;}
-    initialized=true;bootstrap=null;setup.hidden=true;status.textContent='Инструкция вставлена. Если не отправилась, нажмите Enter.';
-    // The user's Open ChatGPT action authorizes this one fixed, non-secret setup message.
-    for(let i=0;i<15;i++){await new Promise(r=>setTimeout(r,100));const b=sendButton();if(location.pathname==='/'&&b&&!b.disabled&&!generating()&&composer()&&(composer().value??composer().innerText??composer().textContent??'').trim()===instruction.trim()){b.click();break;}}
+    if(!bootstrap||location.pathname!=='/'||generating()||settingUp||disposed)return;
+    settingUp=true;
+    try{
+      const instruction=bootstrap;
+      let el=composer();
+      if(el&&!empty(el)&&!editor.matches(el,instruction)){status.textContent='Поле ввода занято. Очистите его перед вставкой.';return;}
+      if(!el||!editor.matches(el,instruction)){
+        if(!put(instruction)){status.textContent='Редактор не готов или вставка не поддерживается.';return;}
+      }
+      const r=await msg({type:'bootstrapDone'});
+      if(!r?.ok){status.textContent='Сессия истекла. Откройте ChatGPT из VS Code повторно.';return;}
+      initialized=true;bootstrap=null;setup.hidden=true;copySetup.hidden=true;review.hidden=true;status.textContent='Инструкция вставлена. Проверьте её и нажмите Enter.';
+    }finally{settingUp=false;}
   }
   setup.addEventListener('click',()=>setupChat().catch(e=>status.textContent=e.message));
-  if(bootstrap){
-    for(let i=0;i<40&&!composer();i++)await new Promise(r=>setTimeout(r,250));
-    if(composer()&&empty(composer()))await setupChat().catch(e=>status.textContent=e.message);
+  copySetup.addEventListener('click',async()=>{
+    if(!bootstrap)return;
+    try{await navigator.clipboard.writeText(bootstrap);status.textContent='Инструкция скопирована. Вставьте Ctrl+V в пустое поле чата и нажмите «Вставить инструкцию».';}
+    catch{review.value=bootstrap;review.hidden=false;review.focus();review.select();status.textContent='Скопируйте выделенную инструкцию Ctrl+C, вставьте в чат и нажмите «Вставить инструкцию».';}
+  });
+  async function initialize(){
+    for(let i=0;i<60&&bootstrap&&!disposed&&location.pathname==='/';i++){
+      const el=composer();
+      if(el&&(empty(el)||editor.matches(el,bootstrap)))await setupChat();
+      if(!bootstrap)return;
+      if(el&&!empty(el)&&!editor.matches(el,bootstrap))break;
+      await new Promise(r=>setTimeout(r,500));
+    }
+    if(bootstrap&&!disposed)status.textContent='Не удалось автоматически заполнить редактор. Нажмите «Вставить инструкцию» или воспользуйтесь копированием.';
   }
+  if(bootstrap)initialize().catch(e=>status.textContent=e.message);
   function detect(){
     if(!initialized||disposed||busy||result||generating()||!/^\/c\/[^/]+\/?$/.test(location.pathname))return;
     const turns=document.querySelectorAll('[data-message-author-role]');
